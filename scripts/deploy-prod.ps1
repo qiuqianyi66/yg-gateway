@@ -395,6 +395,43 @@ function Test-HealthOnce([int]$p) {
     return [pscustomobject]@{ Ok = $ok; Status = $r.Status; Healthy = $healthy; Total = $total; Body = $r.Body }
 }
 
+# 换版窗口的池子脆弱性提示（**只提示，不改任何判定与退出码**）。
+# 为什么需要：默认 -MinHealthy 1，而 /healthz 在「0 健康号」时返回 503（LESSONS L-13）。
+# 若池子里只有 1 个健康号、它恰好在这几十秒窗口被冷却（刚被限流/上游 429），健康检查就会判失败
+# → **自动回滚一个本来正常的二进制**（退出码 2），现场看起来像「新版坏了」。
+# 2026-12-01 实测池子就是 1/4 承载（3 个 paused），所以这条不是假想风险。
+function Show-PoolCaveat([string]$configPath, [int]$port, [int]$minHealthy) {
+    try {
+        if (-not (Test-Path -LiteralPath $configPath)) { return }
+        $txt = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8
+        if ($txt -notmatch '"api_key"\s*:\s*"([^"]+)"') { return }
+        $key = $Matches[1]
+        $req = [System.Net.HttpWebRequest]::Create('http://127.0.0.1:' + $port + '/status')
+        $req.Timeout = 4000
+        $req.ReadWriteTimeout = 4000
+        $req.Headers['Authorization'] = 'Bearer ' + $key
+        $resp = $req.GetResponse()
+        $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)
+        $body = $sr.ReadToEnd()
+        $sr.Close()
+        $resp.Close()
+        $j = $body | ConvertFrom-Json
+        $healthy = [int]$j.healthy
+        $total = [int]$j.total
+        $paused = @($j.accounts | Where-Object { $_.paused }).Count
+        if ($healthy -le $minHealthy) {
+            Write-Warn2 ('池子 healthy=' + $healthy + '/' + $total + '（paused=' + $paused + '）：换版窗口里这个号一旦冷却，' +
+                '健康检查就会判失败并自动回滚（退出码 2），看起来像「新版坏了」。确认可用号够用，或显式 -MinHealthy 0。')
+        } elseif ($healthy -lt $total) {
+            Write-Warn2 ('池子 healthy=' + $healthy + '/' + $total + '（paused=' + $paused + '）：可用余量偏小，换版期间别并发压测。')
+        } else {
+            Write-Ok ('池子 healthy=' + $healthy + '/' + $total)
+        }
+    } catch {
+        Write-Step '池子状态：查询失败（不影响换版，只是少了这条风险提示）'
+    }
+}
+
 function Wait-Health([int]$p, [int]$timeoutSec) {
     $deadline = (Get-Date).AddSeconds($timeoutSec)
     $last = $null
@@ -658,6 +695,7 @@ try {
         return
     }
     Write-Ok '候选是合法 PE（MZ + PE 签名）'
+    Show-PoolCaveat $configPath $Port $MinHealthy
 
     if ($DryRun) {
         Write-Head '-DryRun：只打印计划，不动任何东西'
