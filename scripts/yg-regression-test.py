@@ -13,7 +13,7 @@ yg-gateway 生产稳定性回归（worst-case 覆盖版）
   S5  无效输入族        坏 auth→401；畸形 JSON→400；不存在模型→4xx；空 messages→400
   S6  超大 body         >64MB → 期望 413（body 上限，非 guardrail 拦截）
   S7  流式完整性        M 次 SSE：期望全部 200 且以 data: [DONE] 收尾
-  S8  并发无 panic      8 线程 × 2 请求 → 期望全有响应（200/429），无 5xx/超时
+  S8  并发无 panic      8 线程 × 2 请求 → 断言全有响应（不挂死）；5xx 比例另立容量判据，\n                        单号承载时显式 SKIP（不适用 ≠ 通过）
 
 用法：python yg-regression-test.py [-n 健康次数] [--model <模型>] [--skip S4,S8] [--base <url>] [--s4]
 默认模型 cn:wb-lite（2026-12-01 实测：200 + 正常 content + 积分 Δ0）。
@@ -171,6 +171,20 @@ def check(name, cond, detail=""):
     else:
         FAIL.append(name)
         print(f"  [FAIL] {name} {detail}")
+
+
+SKIPPED = []
+
+
+def skip_check(name, why):
+    """「不适用」既不是 PASS 也不是 FAIL：记一行 SKIP 并写明原因。
+
+    2026-12-01 修：S8 原来打 `[obs] 5xx=9` 却判 PASS —— 标题写着「无 5xx」，实际判据只查
+    「有响应」。单号承载时 503 是容量问题不是缺陷，但那不等于「通过」：把不适用记成 PASS
+    等于给后续看报告的人一个假绿灯。
+    """
+    SKIPPED.append(name)
+    print(f"  [SKIP] {name}：{why}")
 
 
 def s1_config(key):
@@ -414,7 +428,7 @@ def s7_stream(key, model, n=5):
 
 
 def s8_concurrency(key, model):
-    print("\n== S8 并发 8 线程 × 2 请求（无 panic 无 5xx）==")
+    print("\n== S8 并发 8 线程 × 2 请求（断言不挂死；5xx 另判容量）==")
     results = []
     lock = threading.Lock()
 
@@ -437,11 +451,24 @@ def s8_concurrency(key, model):
         st_counts[s] = st_counts.get(s, 0) + 1
     total = len(results)
     print(f"  {total}/16 有响应  状态分布={st_counts}  耗时={time.time()-t0:.1f}s")
-    check("16/16 有响应", total == 16, f"{total}/16")
-    # 核心：并发下无 panic 无挂死。5xx(上游冷却)/超时(上游慢) 属外部状态，作观察报告不判 FAIL
+    # 判据一（本节的 PASS/FAIL）：并发不挂死 —— 16 个请求都要有响应。
+    check("16/16 有响应（并发不挂死）", total == 16, f"{total}/16")
     n5xx = sum(1 for s, _ in results if s >= 500)
     ntimeout = sum(1 for s, _ in results if s == -1)
     print(f"  [obs] 5xx={n5xx} timeout={ntimeout} alive={alive}")
+
+    # 判据二（容量）：5xx 比例。它只在池子里有 ≥2 个健康号时成立 ——
+    # 单号承载时 503 撞的是**在飞上限**，属容量事实而不是网关缺陷，因此显式 SKIP 并写明，
+    # 不判 PASS（不适用 ≠ 通过），也不判 FAIL（否则天天红、训练人忽略红灯）。
+    st, sdata, _, _ = request("/status", key, body=None)
+    healthy = sdata.get("healthy") if (st == 200 and isinstance(sdata, dict)) else None
+    tot = sdata.get("total") if (st == 200 and isinstance(sdata, dict)) else None
+    if isinstance(healthy, int) and isinstance(tot, int) and healthy >= 2:
+        ratio = n5xx / max(total, 1)
+        check(f"并发 5xx 比例 <50%（容量，healthy={healthy}/{tot}）", ratio < 0.5, f"{n5xx}/{total}")
+    else:
+        skip_check("并发 5xx 比例",
+                   f"池子 healthy={healthy}/{tot}（单号承载，503 是在飞上限不是缺陷）；要看容量判据请先恢复账号")
 
 
 def main():
@@ -533,7 +560,9 @@ def main():
     if "S4" not in skip_with_s4_default: s4_session_rpm(key, model)
 
     print("\n" + "=" * 50)
-    print(f"PASS {len(PASS)} | FAIL {len(FAIL)}")
+    print(f"PASS {len(PASS)} | FAIL {len(FAIL)} | SKIP {len(SKIPPED)}")
+    if SKIPPED:
+        print("SKIP 项（不适用，不算通过）:", SKIPPED)
     if FAIL:
         print("FAIL 项:", FAIL)
         sys.exit(1)
