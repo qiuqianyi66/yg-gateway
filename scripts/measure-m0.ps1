@@ -189,7 +189,11 @@ foreach ($t in $items) {
 
     # 验收：机器判据只看退出码。**不看模型自述**——「我改好了」不算完成。
     if ($t.verify) {
-        $vOut = & powershell -NoProfile -Command ([string]$t.verify) 2>&1
+        # 占位符替换：模型只能返回文本、不能自己建文件，所以「真任务型」验收往往要指向
+        # 本次运行的产物。支持 {out}=输出目录、{id}=任务 id、{answer}=该任务的答案文件。
+        $vCmd = [string]$t.verify
+        $vCmd = $vCmd.Replace('{out}', $OutDir).Replace('{id}', [string]$t.id).Replace('{answer}', [string]$one.out_file)
+        $vOut = & powershell -NoProfile -Command $vCmd 2>&1
         $one.verify_exit = $LASTEXITCODE
         $tail = @($vOut | Select-Object -Last 8) -join "`n"
         $one.verify_tail = $tail

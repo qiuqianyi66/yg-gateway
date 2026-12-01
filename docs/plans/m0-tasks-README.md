@@ -44,3 +44,19 @@ powershell -NoProfile -File scripts/measure-m0.ps1 -Tasks <你的 tasks.json> -D
 - 判据（≥6/10 达标、5/10 补测、≤4/10 退回供给侧）**只在 10 条时成立**，条数不对报告写 `n/a`。
 - 站侧那份 `docs/research/m0-result-2026-12-01.md` 是**单轮问答口径**（它自己打分 2/2），
   和本清单的「验收命令」口径不是一回事，不要合并成一个绿灯。
+## 验收命令可用占位符（模型不能自己建文件，验收常要指向产物）
+
+| 占位符 | 替换成 |
+|---|---|
+| `{out}` | 本次输出目录（`artifacts/manual-tests/m0-<时间戳>`） |
+| `{id}` | 该任务 id |
+| `{answer}` | 该任务的答案文件（`<out>/<id>.answer.md`） |
+
+例（判据是内容级，不是 `exit 0`）：
+
+```json
+"verify": "$a = Get-Content \"{answer}\" -Raw; if ($a -match '1000000') { exit 0 } else { exit 1 }"
+```
+
+注意：只做字面替换，不转义 —— 路径含空格/中文时自己加引号。**别写 `cmd /c exit 0` 这类恒真命令**，
+那等于没判据。
