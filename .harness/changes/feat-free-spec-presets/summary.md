@@ -93,3 +93,19 @@ internal/server/guardrail.go README.md` 并删除三个新测试文件 + 本目�
   `TestFreeSpecKnownLimitSerialized` 的「全未知」名单扩到 5 家、
   `TestNormalizeProvidersFreePresets` 表加两行（tokenhub models=1、bailian models=2）。
   门禁：`go test ./...` 全绿、`pre-commit -Fast` 11/11。
+## 2026-12-01 追加三（U3 回填：端点复核，凭证仍 unknown）
+
+- 工具就绪：`scripts/check-free-lanes.ps1` 新增 `-Probe`（不要 key，只验 base_url 活不活）；
+  同批修掉三处硬伤（`-SkipHttpErrorCheck` 是 PS7 参数、本机只有 5.1；config 只写 preset
+  时没有 base_url 字段被判假跳过；preset 表与 provider.go 漂移无告警）。详见
+  `.harness/changes/feat-m0-runner-and-lane-probe/summary.md`。
+- 2026-12-01 复核（**无 key**，`-Probe` 实跑）：
+  - `qiniu` HTTP 200 —— 目录可匿名列出 92 个模型；4 个 free 模型
+    （`qiniu/conatus-free`、`z-ai/glm-4.5-air-free`、`moonshotai/kimi-k3-free`、
+    `nvidia/nemotron-3-ultra-550b-a55b0-free`）**均仍在目录中**（观察，非承诺）。
+  - `xfyun` / `zhipu` / `tokenhub` / `bailian` 均 HTTP 401 —— 端点活着，**只缺凭证**。
+  - 结论状态：**凭证 = UNKNOWN**（不是「不可用」）。`-Chat` 与服务端 `/models` 带 key 实测
+    仍未做，等 key；拿到后跑
+    `powershell -NoProfile -File scripts/check-free-lanes.ps1 -Config <cfg> -Chat`。
+- 生产 config 尚未写入三条新 preset（`tokenhub`/`bailian`；`qiniu`/`xfyun`/`zhipu` 亦未配）：
+  `D:\yg-gateway\config.json` 目前无 `providers` 段，属于**未配置**而非故障。
