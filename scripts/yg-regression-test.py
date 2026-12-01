@@ -471,8 +471,12 @@ def s8_concurrency(key, model):
         for j in range(2):
             st, data, dt, _ = request("/v1/chat/completions", key,
                                       {"model": model, "messages": [{"role": "user", "content": f"conc w{w} #{j}"}], "stream": False})
+            # 传输层错误（st == -1）要带原因：只打一个 -1 等于没给现场（同 rehearsal 那条教训）
+            err = ""
+            if st == -1 and isinstance(data, dict):
+                err = str(data.get("error") or "")
             with lock:
-                results.append((st, dt))
+                results.append((st, dt, err))
 
     threads = [threading.Thread(target=worker, args=(w,)) for w in range(8)]
     t0 = time.time()
@@ -482,15 +486,22 @@ def s8_concurrency(key, model):
         t.join(timeout=180)
     alive = sum(1 for t in threads if t.is_alive())
     st_counts = {}
-    for s, _ in results:
+    for s, _, _e in results:
         st_counts[s] = st_counts.get(s, 0) + 1
     total = len(results)
-    print(f"  {total}/16 有响应  状态分布={st_counts}  耗时={time.time()-t0:.1f}s")
-    # 判据一（本节的 PASS/FAIL）：并发不挂死 —— 16 个请求都要有响应。
-    check("16/16 有响应（并发不挂死）", total == 16, f"{total}/16")
-    n5xx = sum(1 for s, _ in results if s >= 500)
-    ntimeout = sum(1 for s, _ in results if s == -1)
-    print(f"  [obs] 5xx={n5xx} timeout={ntimeout} alive={alive}")
+    # 2026-12-01 修：原来把传输层失败（st == -1）也算成"有响应"，于是
+    # `状态分布={503:9, -1:1, 200:6}` 仍然 PASS —— 而"请求没回来"本身就是挂死，
+    # 正是本节要拦的东西。现在只把**拿到 HTTP 状态**的算响应。
+    nerr = sum(1 for s, _d, _e in results if s == -1)
+    ok_resp = total - nerr
+    print(f"  {ok_resp}/{total} 返回 HTTP 状态  分布={st_counts}  耗时={time.time()-t0:.1f}s")
+    check("全部请求返回 HTTP 状态（并发不挂死）", nerr == 0 and total == 16, f"{ok_resp}/{total}，传输层失败={nerr}")
+    if nerr:
+        msgs = sorted({e for _s, _d, e in results if e})
+        for m in msgs[:3]:
+            print(f"  [err] 传输层失败原因：{m[:200]}")
+    n5xx = sum(1 for s, _d, _e in results if s >= 500)
+    print(f"  [obs] 5xx={n5xx} transport_err={nerr} alive={alive}")
 
     # 判据二（容量）：5xx 比例。它只在池子里有 ≥2 个健康号时成立 ——
     # 单号承载时 503 撞的是**在飞上限**，属容量事实而不是网关缺陷，因此显式 SKIP 并写明，
