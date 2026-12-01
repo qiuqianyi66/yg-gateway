@@ -55,6 +55,44 @@ def load_key():
     return key
 
 
+def probe_model(base, key, model):
+    """探一发：返回 (status, data, dt, content)。content 为空也算不可用（空回答不是健康基线）。"""
+    st, data, dt, _ = request("/v1/chat/completions", key,
+                              {"model": model, "messages": [{"role": "user", "content": "probe"}]})
+    content = ""
+    if st == 200 and isinstance(data, dict):
+        try:
+            content = data["choices"][0]["message"].get("content") or ""
+        except Exception:
+            content = ""
+    return st, data, dt, content
+
+
+def list_free_candidates(base, key):
+    """只列名不探测：×0 或没有倍率标注的模型（倍率未知 ≠ 免费，所以命名字面义只是候选）。"""
+    import re as _re
+    st, data, _, _ = request("/v1/models", key, body=None)
+    if st != 200 or not isinstance(data, dict):
+        return []
+    ids = [m.get("id") for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")]
+    return [i for i in ids if ("×" not in i or _re.search(r"×0(\.0+)?$", i))]
+
+
+def pick_free_model(base, key, exclude=None, max_try=4):
+    """失败时先找免费替代，不要直接回退付费。
+
+    为什么（2026-12-01 实测）：默认模型 cn:hy3 ×0 被上游下线，旧逻辑当场回退到
+    cn:deepseek-v4.1-flash ×0.11，一轮回归白烧约 12 credits。先试免费车道，全不通再谈付费。
+    """
+    for cand in list_free_candidates(base, key)[:max_try]:
+        if cand == exclude:
+            continue
+        st, _d, _dt, content = probe_model(base, key, cand)
+        if st == 200 and (content or "").strip():
+            return cand
+    return None
+
+
 def preflight(base, key):
     """开跑前探活：网关不通就立刻死，不卡 180s 超时。"""
     import socket
@@ -78,9 +116,17 @@ def preflight(base, key):
             total = data.get("total", "?")
             cooling = data.get("cooling", 0)
             disabled = data.get("disabled", 0)
-            print(f"[preflight] /status OK  healthy={healthy}/{total}  cooling={cooling}  disabled={disabled}")
+            accts = data.get("accounts") or []
+            paused = sum(1 for a in accts if isinstance(a, dict) and a.get("paused"))
+            print(f"[preflight] /status OK  healthy={healthy}/{total}  cooling={cooling}"
+                  f"  disabled={disabled}  paused={paused}")
             if healthy == 0 or healthy == "?":
                 print("        ⚠️ 零健康账号，S2/S7 等真实请求用例大概率会 503")
+            elif isinstance(healthy, int) and isinstance(total, int) and total > 1 and healthy < total:
+                # 2026-12-01：4 个号里 3 个 paused，只有 1 个承载 → S8 并发 16 请求打出 9 个 503。
+                # 这条不判 FAIL（503 是池子容量问题，不是网关 bug），但必须让人一眼看见。
+                print(f"        ⚠️ 仅 {healthy}/{total} 个账号在承载（paused={paused} disabled={disabled}），"
+                      f"并发用例会撞单号在飞上限（实测 S8 会出多个 503）")
     except Exception:
         pass  # /status 不通不挡，后面 S1 会报
 
@@ -406,6 +452,8 @@ def main():
     ap.add_argument("--skip", default="", help="逗号分隔：S3,S4 等")
     ap.add_argument("--s4", action="store_true",
                     help="显式开启 S4（21 连发触发上游冷却，只该在有账号余量时跑）")
+    ap.add_argument("--auto-free-model", action="store_true",
+                    help="忽略默认模型，自动从 /v1/models 里挑一个实测可用的零积分车道")
     ap.add_argument("--base", default=BASE, help="网关地址（默认生产 7863；测试用 7864）")
     args = ap.parse_args()
     skip = {s.strip().upper() for s in args.skip.split(",") if s.strip()}
@@ -420,26 +468,49 @@ def main():
 
     preflight(BASE, key)
 
-    # 模型探测（含 fallback）
-    st, data, dt, _ = request("/v1/chat/completions", key,
-                              {"model": model, "messages": [{"role": "user", "content": "probe"}]})
+    # --auto-free-model：不看默认模型，直接挑一条实测可用的零积分车道
+    if args.auto_free_model:
+        picked0 = pick_free_model(BASE, key)
+        if not picked0:
+            print("[fatal] --auto-free-model：/v1/models 里 ×0/无倍率候选没有一条通过（200 + 非空 content）")
+            sys.exit(2)
+        model = picked0
+        print(f"  [probe] 自动选定免费车道 {model}")
+
+    # 模型探测（含 fallback）。判据① HTTP 200 ② content 非空：
+    # 空回答不能当健康基线（2026-12-01 踩过：16-token 预算下 13 个模型都"空"，那是预算不足不是缺陷）。
+    st, data, dt, content = probe_model(BASE, key, model)
+    if st == 200 and not (content or "").strip():
+        print(f"  [probe] {model} 返回 200 但 content 为空 → 不算可用"
+              f"（若上游 max_tokens 很小，这是预算被 thinking 吃满，不是网关缺陷）")
+        st = 0
+        data = {"error": {"code": "empty_content"}}
     if st != 200:
         err_code = (data.get("error") or {}).get("code") if isinstance(data.get("error"), dict) else None
         print(f"  [probe] {model} 失败 status={st} code={err_code}")
         if err_code in ("no_healthy_account", "no_healthy_upstream"):
             print("        池子全冷却/全禁用，先跑 /status 看账号状态，别急着跑回归")
         if user_pinned_model:
-            print(f"        你手动指定了 --model {model}，不自动 fallback；确认模型名是否正确")
+            free = list_free_candidates(BASE, key)
+            print(f"        你手动指定了 --model，不自动 fallback；当前免费候选：{', '.join(free) or '（无）'}")
             sys.exit(2)
-        print(f"        回退到 {FALLBACK_MODEL}（⚠️ 付费模型 ×0.11，会耗积分）")
-        model = FALLBACK_MODEL
-        st, data, dt, _ = request("/v1/chat/completions", key,
-                                  {"model": model, "messages": [{"role": "user", "content": "probe"}]})
+        # 先试免费替代，全不通再谈付费（旧逻辑直接回退付费，一轮白烧约 12 credits）
+        picked = pick_free_model(BASE, key, exclude=model)
+        if picked:
+            print(f"        自动切到免费车道 {picked}（零积分）")
+            model = picked
+            st, data, dt, content = probe_model(BASE, key, model)
         if st != 200:
-            err2 = (data.get("error") or {}).get("code") if isinstance(data.get("error"), dict) else None
-            print(f"  [probe] {FALLBACK_MODEL} 也失败 status={st} code={err2}")
-            print("        两个模型都打不通：先看 /status 池子状态，或上游 CodeBuddy 挂了")
-            sys.exit(2)
+            print(f"        回退到 {FALLBACK_MODEL}（⚠️ 付费模型，会耗积分）")
+            model = FALLBACK_MODEL
+            st, data, dt, content = probe_model(BASE, key, model)
+            if st != 200:
+                err2 = (data.get("error") or {}).get("code") if isinstance(data.get("error"), dict) else None
+                print(f"  [probe] {FALLBACK_MODEL} 也失败 status={st} code={err2}")
+                print("        免费车道与付费回退都打不通：先看 /status 池子状态，或上游 CodeBuddy 挂了")
+                sys.exit(2)
+    if not (content or "").strip():
+        print(f"  [probe] {model} 仍无内容，但状态 200：S2/S7 会把这当通过，请人工确认 max_tokens 设置")
     print(f"  [probe] {model} OK dt={dt:.1f}s")
 
     # S4 默认 skip：它会故意打 21 连发触发 429，污染生产账号冷却，属「显式点名才跑」。
