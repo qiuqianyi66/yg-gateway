@@ -48,6 +48,10 @@ func (run *chatRun) serveStream(w http.ResponseWriter, acct *auth.Auth, rc io.Re
 		upstream.WithErrorFrameObserver(func(payload string) { errFrame = payload }),
 		upstream.WithMarkupRepair(repair),
 	}
+	// P1-1：每个工具调用记一次（name 只在首片出现，观察者挂在这个时机）。
+	if ld := h.cfg.Tools; ld != nil {
+		streamOpts = append(streamOpts, upstream.WithToolCallObserver(ld.Record))
+	}
 	if ka := upstream.SSEKeepAlive(); ka > 0 {
 		streamOpts = append(streamOpts, upstream.WithKeepAlive(ka))
 	}
@@ -186,6 +190,8 @@ func (run *chatRun) serveNonStream(w http.ResponseWriter, acct *auth.Auth, rc io
 	// 只在「没有结构化 tool_calls」且「finish_reason 为 stop」时生效（见 dsml.go）；
 	// 名单为空时走弱判定（tools 声明在中转环节丢失是常态）。
 	mrepair := upstream.RepairAggregatedResponse(resp, declaredTools, true)
+	// P1-1：非流式工具调用计数（修复后取，才数得到被还原出来的调用）。
+	recordNonStreamToolCalls(h.cfg.Tools, resp)
 	if n := mrepair.Converted(); n > 0 {
 		log.Printf("INFO: [server] non-stream model=%s: repaired %d native tool call(s) from assistant text (tool names known=%d)",
 			bareModel, n, len(declaredTools))

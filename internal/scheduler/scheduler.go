@@ -131,6 +131,9 @@ type Scheduler struct {
 	// balanceGate 余额刷新的同类保护：StartBalanceRefresh 的循环与面板手动触发都会调
 	// RunBalanceRefreshNow；余额不是 taskKind（独立分钟级排程），单列一把锁。
 	balanceGate sync.Mutex
+
+	// probes 探测成本账本（F5）：nil = 未注入（旧装配与单测默认，行为零变化）。
+	probes ProbeSink
 }
 
 // taskGateSlots 是 taskGates 的槽位数。taskKind 目前 7 个（checkin/travel/activity/
@@ -585,13 +588,15 @@ func (s *Scheduler) RunCheckinNow() {
 		// 下方余额查询照常跑（企业额度走 get-enterprise-user-usage 口径，且是
 		// credit_floor 判定与面板额度展示的唯一数据源）。
 		if !a.IsEnterprise() {
-			if err := s.cfg.Upstream.DailyCheckin(a); err != nil {
+			// F5：签到也是一次上游探测（失败照样记账——失败同样消耗风控预算/时间）。
+			ckErr := s.probeDo(taskCheckin.String(), a, func() error { return s.cfg.Upstream.DailyCheckin(a) })
+			if ckErr != nil {
 				// "今天已签到"是幂等成功（上游对重复签到返回 code!=0），不再当失败打 error 行。
-				if upstream.IsAlreadyCheckin(err) {
+				if upstream.IsAlreadyCheckin(ckErr) {
 					s.cfg.Pool.NoteCheckinDone(st.UID)
 					log.Printf("checkin %s: 今天已签到（幂等）", logfmt.Label(st.UID, st.Nickname))
 				} else {
-					log.Printf("checkin %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+					log.Printf("checkin %s: %v", logfmt.Label(st.UID, st.Nickname), ckErr)
 				}
 				// 其余业务错误也继续走余额查询
 			} else {
@@ -662,8 +667,10 @@ func (s *Scheduler) runActivity(ctx context.Context) {
 		}
 		first = false
 		cid := fmt.Sprintf("wb2api-%d", time.Now().UnixMilli())
-		if err := s.cfg.Upstream.ReportChatActivity(a, cid, ""); err != nil {
-			log.Printf("activity %s: %v", logfmt.Label(a.UID, a.Nickname), err)
+		// F5：活跃上报同样是一次上游探测。
+		actErr := s.probeDo(taskActivity.String(), a, func() error { return s.cfg.Upstream.ReportChatActivity(a, cid, "") })
+		if actErr != nil {
+			log.Printf("activity %s: %v", logfmt.Label(a.UID, a.Nickname), actErr)
 			continue
 		}
 		s.checkActivityStreak(a) // 上报成功 → 回读 streak 自检
@@ -743,10 +750,12 @@ func (s *Scheduler) runKeepalive(ctx context.Context) {
 		if keepaliveSpread > 0 {
 			log.Printf("keepalive %s: slot +%s（offset=%s）", logfmt.Label(sl.uid, sl.nick), sl.off, sl.off)
 		}
-		if err := s.cfg.Upstream.RefreshToken(sl.a); err != nil {
-			log.Printf("keepalive %s: %v", logfmt.Label(sl.uid, sl.nick), err)
+		// F5：保活也是一次上游探测（token 刷新失败同样记账，失败率是止损依据）。
+		kaErr := s.probeDo(taskKeepalive.String(), sl.a, func() error { return s.cfg.Upstream.RefreshToken(sl.a) })
+		if kaErr != nil {
+			log.Printf("keepalive %s: %v", logfmt.Label(sl.uid, sl.nick), kaErr)
 			var ue *upstream.Error
-			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !sl.disabled {
+			if errors.As(kaErr, &ue) && ue.Kind == upstream.ErrSessionDead && !sl.disabled {
 				if s.cfg.Pool.NoteSessionDead(sl.uid) {
 					log.Printf("keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(sl.uid, sl.nick), pool.SessionDeadThreshold())
 				}
@@ -758,97 +767,4 @@ func (s *Scheduler) runKeepalive(ctx context.Context) {
 			log.Printf("keepalive %s save: %v", logfmt.Label(sl.uid, sl.nick), err)
 		}
 	}
-}
-
-// RunBalanceRefreshNow 并发查询余额并更新池内 credits。
-// 账号范围：默认跳过禁用账号；schedule.include_disabled_in_tasks 打开时一并刷新
-// （轮换用法下据此判断下一个该启用谁）。注意 ReenableIfCredits 对 disabled 是
-// no-op，所以本开关**不会**导致禁用号被自动解冻——它只让已有账号的积分保持新鲜。
-// 解冻语义与签到一致（ReenableIfCredits：余额 > 0 的冷却账号自动解冻），
-// 但不做签到、不刷新 token——只让"积分"这个观测量保持新鲜。
-// 供两类入口复用：后台周期任务（StartBalanceRefresh）与面板手动全量刷新。
-func (s *Scheduler) RunBalanceRefreshNow() {
-	if !s.balanceGate.TryLock() {
-		log.Printf("balance: 余额刷新已在执行，跳过本次触发（P2-5）")
-		return
-	}
-	defer s.balanceGate.Unlock()
-	var wg sync.WaitGroup
-	expiringSoon := s.ExpiringSoonWindow()
-	includeDisabled := s.includeDisabledInTasks()
-	for _, st := range s.cfg.Pool.List() {
-		if st.Disabled && !includeDisabled {
-			continue
-		}
-		a := s.cfg.Pool.AuthByUID(st.UID)
-		// 非 codebuddy provider（APIKey 认证）没有 OAuth token，也没有 credits 余额体系：
-		// 跳过，否则每轮都打 codebuddy 积分接口拿 401、刷 error 日志，还可能被
-		// ReenableIfCredits 按「remain=0」误改启用态。判据与其余调度点同口径。
-		if a == nil || a.AccessTokenValue() == "" {
-			continue
-		}
-		wg.Add(1)
-		go func(a *auth.Auth, uid string) {
-			defer wg.Done()
-			defer gosafe.Recover("scheduler/balance-refresh")
-			remain, total, expiring, earliestAt, earliestRemaining, err := s.cfg.Upstream.UserResourceDetailedWithExpiry(a, expiringSoon)
-			if err != nil {
-				log.Printf("balance %s: %v", logfmt.Label(uid, a.Nickname), err)
-				return
-			}
-			s.cfg.Pool.ReenableIfCredits(uid, remain, total)
-			s.cfg.Pool.SetCreditsDetailed(uid, remain, total, expiring, earliestAt, earliestRemaining)
-		}(a, st.UID)
-	}
-	wg.Wait()
-}
-
-// StartBalanceRefresh 后台周期性余额刷新（独立 ticker goroutine，ctx 取消即停）。
-// interval<=0 不启动（schedule.balance_refresh_enabled=false 时 main 不调用即可）。
-// 独立于 Run 的小时制排程：余额是分钟级观测量，不值得为它扩展 nextFire 的粒度。
-// 运行期可用 SetBalanceInterval 热改间隔（下一轮生效）。
-func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Duration) {
-	if interval <= 0 {
-		return
-	}
-	s.balanceInterval.Store(int64(interval))
-	go func() {
-		defer gosafe.Recover("scheduler/balance-ticker")
-		var logged time.Duration
-		for {
-			cur := time.Duration(s.balanceInterval.Load())
-			if cur != logged {
-				log.Printf("scheduler: 余额后台刷新每 %s（暂停中显示 0s）", cur)
-				logged = cur
-			}
-			if cur <= 0 {
-				// 被热改暂停：等重排通知（重新启用时唤醒）或退出。
-				select {
-				case <-ctx.Done():
-					return
-				case <-s.rearmBalance:
-					continue
-				}
-			}
-			timer := time.NewTimer(cur)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-s.rearmBalance:
-				timer.Stop() // 间隔已变：立刻按新值重算
-			case <-timer.C:
-				s.RunBalanceRefreshNow()
-			}
-		}
-	}()
-}
-
-// SetBalanceInterval 热改余额刷新间隔；<=0 表示暂停循环（面板关闭该开关时）。
-func (s *Scheduler) SetBalanceInterval(d time.Duration) {
-	if d < 0 {
-		d = 0
-	}
-	s.balanceInterval.Store(int64(d))
-	poke(s.rearmBalance)
 }

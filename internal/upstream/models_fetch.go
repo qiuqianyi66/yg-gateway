@@ -34,7 +34,7 @@ type ModelInfo struct {
 	Vendor             string   // vendor 厂商标识
 	IsDefault          bool     // isDefault 是否默认模型
 	SupportsReasoning  *bool    // supportsReasoning；nil=目录未声明=**未知**，不是"不支持"（AGENTS.md「缺失≠否定」）
-	SupportsToolCall   bool     // supportsToolCall 是否支持工具调用
+	SupportsToolCall   *bool    // supportsToolCall；nil=目录未声明=**未知**，不是"不支持"（AGENTS.md「缺失≠否定」）
 	OnlyReasoning      bool     // onlyReasoning 是否纯推理模型
 	SupportsImages     *bool    // 顶层 supportsImages（多模态能力，透出到 /v1/models；nil=未知）
 	MaxAllowedSize     int64    // maxAllowedSize 最大允许上下文（与 maxInputTokens 口径并列，上游各自下发）
@@ -74,7 +74,7 @@ type dynModelEntry struct {
 	Disabled        bool     `json:"disabled"`
 	SupportsImages  *bool    `json:"supportsImages"`    // 指针：省略=nil（未知），非 false
 	SupportsReason  *bool    `json:"supportsReasoning"` // 指针：省略=nil（未知），非 false
-	SupportsTool    bool     `json:"supportsToolCall"`
+	SupportsTool    *bool    `json:"supportsToolCall"`
 	OnlyReasoning   bool     `json:"onlyReasoning"`
 	Reasoning       struct {
 		Effort             string   `json:"effort"`

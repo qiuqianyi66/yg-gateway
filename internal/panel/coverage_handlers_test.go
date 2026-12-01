@@ -893,6 +893,34 @@ func TestPanelHandlersAccountCheckin(t *testing.T) {
 	if out["credits"] != nil {
 		t.Errorf("余额未取到时不该回 credits 字段: %+v", out)
 	}
+
+	// (6) global 号：无 CN 签到体系 → 不发签到请求（回归齿：去掉 IsGlobal 分支即 1 次空转），
+	// 仍刷新余额。与 scheduler D4 门控 / login.go / import.go 同口径。
+	glStub := chStubFn(func(c chCaptured) (int, string) {
+		if c.Path == "/v2/billing/meter/daily-checkin" {
+			return 400, `{"code":10001,"msg":"签到活动未开启或已过期"}`
+		}
+		return 200, chResourceBody
+	})
+	pl6 := pool.New("")
+	pl6.Add(chAcct(t, "uid-gl", true))
+	p6 := chPanel(t, Config{Pool: pl6, Upstream: chUpstream(glStub, false)})
+	if !pl6.AuthByUID("uid-gl").IsGlobal() {
+		t.Fatal("前置：uid-gl 应为 realm=global")
+	}
+	out = chWant(t, chDo(t, p6, "POST", "/panel/api/accounts/uid-gl/checkin", ""), http.StatusOK)
+	if n := glStub.count("POST", "/v2/billing/meter/daily-checkin"); n != 0 {
+		t.Errorf("global 号不该调签到端点，命中 %d 次（每次都是一条 10001 空转）", n)
+	}
+	if msg := chStr(t, out["checkin_message"]); !strings.Contains(msg, "global") {
+		t.Errorf("checkin_message = %q, want 含 %q", msg, "global")
+	}
+	if out["checkin_done"] != false {
+		t.Errorf("global 号未执行签到，checkin_done 应为 false: %+v", out)
+	}
+	if got := chNum(t, out["credits"]); got != 400 {
+		t.Errorf("global 号仍应刷新余额，credits = %v, want 400", got)
+	}
 }
 
 // ---------------------------------------------------------------------------

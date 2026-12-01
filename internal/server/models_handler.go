@@ -322,8 +322,11 @@ func applyModelInfoFields(entry map[string]any, mi upstream.ModelInfo) map[strin
 			entry["can_disable_thinking"] = true
 		}
 	}
-	if mi.SupportsToolCall {
-		entry["supports_tool_call"] = true
+	// supports_tool_call 同三值口径：*true → true；*false（上游显式不支持）→ false；
+	// nil → 省略。此前 bool 字段只能 emit true，把「显式不支持」吞成了「未知」，
+	// 能力预检（capability.go）也就永远无法触发。
+	if mi.SupportsToolCall != nil {
+		entry["supports_tool_call"] = *mi.SupportsToolCall
 	}
 	if mi.OnlyReasoning {
 		entry["only_reasoning"] = true

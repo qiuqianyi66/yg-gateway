@@ -89,6 +89,20 @@ type Config struct {
 	// 与 SlowRequestThreshold 配合：端到端耗时超过阈值的完成请求 +1。
 	SlowRequests *metrics.Counter
 
+	// Probes 调度探测账本（F5；可选；nil = 不暴露）。与 scheduler.SetProbeSink
+	// 共享同一实例——/metrics 里的 probe_* 与调度器记账是同一份数据，不重复统计。
+	// 成本列（credits）**无样本时整块省略**：一次探测烧多少额度是 unknown，
+	// 写成 0 会被 rate()/sum() 当真值参与聚合（四态纪律）。
+	Probes *metrics.ProbeLedger
+
+	// Tokens 按 agent_kind 聚合的 token/缓存命中账本（P0；nil = 不暴露）。
+	// 与 /status 的 agent_profile 互补：那边是「最近窗口现算」，这里给 Prometheus
+	// 留时间序列。四态口径见 metrics/tokens.go（miss 未知不累加、不补 0）。
+	Tokens *metrics.TokenLedger
+
+	// Tools 工具调用计数账本（P1-1；nil = 不暴露）。只数 tool 名，不数参数/耗时。
+	Tools *metrics.ToolLedger
+
 	// SlowRequestThreshold 慢请求阈值（端到端耗时）；<=0 = 关闭（旧配置零回归）。
 	// 纯观测计数，不改写请求路径；不依赖后台 goroutine（R9，只在收口 defer 比较一次）。
 	SlowRequestThreshold time.Duration
@@ -241,6 +255,9 @@ type Handler struct {
 	// modelsCache 动态模型目录缓存（10min TTL + 5min 失败负缓存）。**实例字段**而非
 	// 包级全局：每个 NewHandler 自带一份空缓存，用例之间天然隔离（N3，见类型注释）。
 	modelsCache modelsCache
+	// idem Idempotency-Key 窗口（P1-3；见 idempotency.go）。进程内、不落盘，
+	// NewHandler 无条件创建：不带该请求头时零成本。
+	idem *idemStore
 }
 
 // NewHandler 构建 handler。
@@ -260,6 +277,7 @@ func NewHandler(cfg Config) *Handler {
 	h := &Handler{cfg: cfg, mux: http.NewServeMux()}
 	h.readonlyRL = cfg.ReadOnlyRateLimit.build()
 	h.keyRPM = newKeyRPMGuard()
+	h.idem = newIdemStore()
 	h.guardrail = cfg.Guardrail
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
 	h.mux.HandleFunc("POST /v1/messages", h.withAuth(h.anthropicMessages))
@@ -374,7 +392,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if status == 0 {
 				status = http.StatusOK
 			}
-			h.cfg.RequestLog.Record(trace.event(status))
+			e := trace.event(status)
+			// P0：同一份事件喂给 Prometheus 账本（agent 维度）。miss 未知时
+			// missKnown=false，账本只记 _unknown 计数、不把未知当 0。
+			if h.cfg.Tokens != nil {
+				h.cfg.Tokens.Record(e.AgentKind, e.PromptTokens, e.CacheHitTokens,
+					e.CacheMissTokens, !e.CacheMissUnknown)
+			}
+			h.cfg.RequestLog.Record(e)
 		}()
 		h.mux.ServeHTTP(obs, r)
 		return
@@ -611,6 +636,53 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	modelStr, bareModel, upstreamModel := prep.modelStr, prep.bareModel, prep.upstreamModel
 	realm, modelRate, authKey := prep.realm, prep.modelRate, prep.authKey
 	declaredTools := prep.declaredTools
+
+	// P1-2 能力预检：请求声明了 tools[] 且目录**显式**声明该模型不支持工具调用 → 400。
+	// 字段缺失 / 目录未拉到 / 模型不在目录一律放行（unknown ≠ false，见 capability.go）。
+	if h.capabilityMismatch(bareModel, len(reqView.Tools()) > 0) {
+		writeCapabilityMismatch(w, bareModel)
+		return
+	}
+
+	// P1-3 幂等窗口：非流式 + 带 Idempotency-Key 才介入（流式刻意忽略，理由见
+	// idempotency.go 文件头）。必须在 prepareChatRequest 之后（此处才有 stream 标记
+	// 与完整 body），但要在任何响应字节写出之前——所以在这里包一层 captureWriter。
+	if idemKey := r.Header.Get(idemHdrKey); idemKey != "" && !prep.peekStream && h.idem != nil {
+		idemScopeStr := idemScope(r)
+		replay, conflict, inflight := h.idem.begin(idemScopeStr, idemKey, idemHash(body))
+		switch {
+		case conflict:
+			writeOpenAIError(w, http.StatusBadRequest, "idempotency_conflict",
+				"Idempotency-Key was already used with a different request body")
+			return
+		case inflight:
+			w.Header().Set("Retry-After", "1")
+			writeOpenAIError(w, http.StatusConflict, "idempotency_in_progress",
+				"a request with this Idempotency-Key is still in flight")
+			return
+		case replay != nil:
+			if replay.ctype != "" {
+				w.Header().Set("Content-Type", replay.ctype)
+			}
+			w.Header().Set(idemHdrReplay, "1")
+			w.WriteHeader(replay.status)
+			if _, werr := w.Write(replay.body); werr != nil {
+				// 客户端已断连：回放没送达，不重打上游（重打等于重复计费——
+				// 这正是幂等窗口要避免的事），只留痕（R10：显式处理，不静默）。
+				log.Printf("WARN: [server] idempotent replay write failed key=%q: %v", idemKey, werr)
+			}
+			return
+		}
+		cw := &captureWriter{ResponseWriter: w}
+		w = cw
+		defer func() {
+			if cw.status >= 200 && cw.status < 300 && !cw.overflow {
+				h.idem.finish(idemScopeStr, idemKey, cw.status, cw.buf.Bytes(), cw.Header().Get("Content-Type"))
+			} else {
+				h.idem.abort(idemScopeStr, idemKey)
+			}
+		}()
+	}
 
 	// 阶段② 的键派生（会话级键 / 粘性绑定号 / 轮级键）已抽到 chatflow.go 的
 	// deriveSessionKeys——它与粘性开关解耦，且必须在提示词改写之前取。

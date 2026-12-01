@@ -147,6 +147,23 @@ func (h *Handler) metricsHandler(w http.ResponseWriter, r *http.Request) {
 		Type(metricNamePrefix+"unknowns_open", "gauge")
 	p.Counter(metricNamePrefix+"unknowns_open", int64(h.cfg.Pool.OpenUnknownCount()))
 
+	// ---- 调度探测账本（F5）：任务族 × 通道的探测次数/失败/耗时 ----
+	// 成本（credits）在账本里无样本时整块省略——探测烧了多少额度仍是 unknown，
+	// 不写 0（否则 rate()/sum() 会把 0 当真值）。
+	if h.cfg.Probes != nil {
+		p.ProbeLedger(metricNamePrefix, h.cfg.Probes)
+	}
+
+	// ---- 按 agent 的 token / 缓存命中（P0）：/status 的 agent_profile 只有最近窗口，
+	// 这组计数器给时间序列。miss 未知只进 _unknown_total，绝不补 0。
+	if h.cfg.Tokens != nil {
+		p.TokenLedger(metricNamePrefix, h.cfg.Tokens)
+	}
+	// P1-1：工具调用计数（只数名字，不数参数/耗时）。
+	if h.cfg.Tools != nil {
+		p.ToolCalls(metricNamePrefix, h.cfg.Tools)
+	}
+
 	// ---- token 用量（usage 聚合桶；未启用时缺省 0）----
 	if agg := h.usageTotals(); agg != nil {
 		p.Help(metricNamePrefix+"tokens_total", "Accumulated tokens by kind.").

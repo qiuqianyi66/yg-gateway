@@ -54,7 +54,68 @@ type Preset struct {
 	Models  []string
 	// Notes 面向运维的限制说明（免费额度/速率/上下文），不参与出站。
 	Notes string
+	// Free 免费额度形态（F1）。nil = 未知/不适用——**不要**用零值 FreeSpec 顶替。
+	Free *FreeSpec
 }
+
+// ---------------------------------------------------------------------------
+// FreeSpec：把「免费额度长什么样」变成数据（F1）
+// ---------------------------------------------------------------------------
+
+// FreeForm 免费额度形态，与 REQ-station-v2 §三 的 A/B/C/D 一一对应。
+//
+// 为什么用形态而不是厂商：接第 4 家时真正决定代码形状的是「额度怎么来、怎么没」，
+// 不是「谁家的」。
+type FreeForm string
+
+const (
+	// FreePermanent A：永久免费模型（定价为 0，无到期）。
+	FreePermanent FreeForm = "A"
+	// FreeGrant B：新客/周期发放的额度（会到期或按周期重置）。
+	FreeGrant FreeForm = "B"
+	// FreeClient C：只在官方客户端内可用的积分（需客户端指纹，403 风险最高）。
+	FreeClient FreeForm = "C"
+	// FreeData D：授权数据采集换取的算力（次日返包）。
+	FreeData FreeForm = "D"
+)
+
+// ResetKind 额度重置方式。空串 = **未知**，不是 "none"（四态纪律：
+// 「不知道」与「不重置」是两个不同的事实，压成一个值会让选号把未知当永久）。
+type ResetKind string
+
+const (
+	ResetUnknown   ResetKind = ""
+	ResetNone      ResetKind = "none"  // 不重置（一次性/永久）
+	ResetDaily     ResetKind = "daily" // 每日固定时刻重置，不结转
+	ResetRolling5h ResetKind = "rolling_5h"
+	ResetWeekly    ResetKind = "weekly"
+	ResetMonthly   ResetKind = "monthly"
+	ResetOneShot   ResetKind = "one_shot" // 一次性发放，用完即止（有 expires_at）
+)
+
+// FreeLimits 速率/日限。三列都是指针：nil = 未知（序列化时省略），
+// 禁止写 0 ——0 会被调度器读成「不能用」。
+type FreeLimits struct {
+	RPM           *int `json:"rpm,omitempty"`
+	TPM           *int `json:"tpm,omitempty"`
+	DailyRequests *int `json:"daily_requests,omitempty"`
+}
+
+// FreeSpec 一家上游的免费额度形态（纯数据，不参与出站、不参与选号）。
+//
+// 落在这里而不是 provider 运行期状态里，是因为它回答的是「这家额度是什么形状」，
+// 与 ADR-026 的边界一致：运行期余额/健康仍归 pool。
+type FreeSpec struct {
+	Form       FreeForm   `json:"form"`
+	ResetKind  ResetKind  `json:"reset_kind,omitempty"`
+	ResetAt    string     `json:"reset_at,omitempty"` // 如 "00:00"；未知省略
+	Limits     FreeLimits `json:"limits"`
+	ExpiresAt  string     `json:"expires_at,omitempty"` // 一次性额度的到期日；无/未知省略
+	VerifiedAt string     `json:"verified_at,omitempty"`
+	Notes      string     `json:"notes,omitempty"`
+}
+
+func intPtr(v int) *int { return &v }
 
 // Presets 已登记的厂商预设（当前只登记有公开 OpenAI 兼容文档的 Cerebras）。
 //
@@ -70,14 +131,113 @@ var Presets = map[string]Preset{
 		Models:  []string{"gpt-oss-120b", "qwen-3.8-27b"},
 		Notes:   "Free Trial $5 / rate-limited; verify model IDs before enabling",
 	},
+	// 七牛 Conatus Free（F2 的 representative：reset=daily）。
+	// 额度原文口径：实名后每日 1 亿；单笔已到账 >100 元充值后每日 10 亿；每日 00:00
+	// 重置不结转；用尽**直接拒**（不扣余额、不自动切模型）→ 403/400 带额度语义。
+	// 截止日有两套口径（11-30 / 12-31），故 verified_at 必填、到期前 7 天预警。
+	"qiniu": {
+		ID:      "qiniu",
+		Kind:    KindOpenAICompat,
+		Quota:   QuotaMetered,
+		BaseURL: "https://api.qnaigc.com/v1",
+		// Models 来自 2026-11-30 公开 /v1/models 实拉的 4 条 `-free`（92 个模型里筛出）；
+		// 免费模型会增减，别把这份名单当长期契约——用前重拉一次。
+		Models: []string{
+			"qiniu/conatus-free",
+			"z-ai/glm-4.5-air-free",
+			"moonshotai/kimi-k3-free",
+			"nvidia/nemotron-3-ultra-550b-a55b0-free",
+		},
+		Notes: "实名后日 1 亿 token（>100 元到账后日 10 亿）；00:00 重置不结转；用尽直接拒",
+		Free: &FreeSpec{
+			Form:       FreeGrant,
+			ResetKind:  ResetDaily,
+			ResetAt:    "00:00",
+			Limits:     FreeLimits{}, // 日请求/RPM 官方未给 → 未知，省略
+			VerifiedAt: "2026-11-29",
+			Notes:      "截止日两套口径（11-30 / 12-31），需每天复核",
+		},
+	},
+	// 讯飞星辰（F3 的 representative：reset=one_shot，31 天）。
+	// 注意：额度自注册起算 —— 早注册会白耗，接入要挑时机。
+	"xfyun": {
+		ID:      "xfyun",
+		Kind:    KindOpenAICompat,
+		Quota:   QuotaMetered,
+		BaseURL: "https://maas-api.cn-huabei-1.xf-yun.com/v2",
+		Models:  []string{"spark-x2.6"},
+		Notes:   "新客 10 亿 / 31 天（自注册起算）；另有 /anthropic 端点（出站 adapter 未做）",
+		Free: &FreeSpec{
+			Form:       FreeGrant,
+			ResetKind:  ResetOneShot,
+			Limits:     FreeLimits{},
+			VerifiedAt: "2026-11-29",
+			Notes:      "expires_at 由注册日 +31 天推出，注册后必须回填",
+		},
+	},
+	// 智谱 BigModel（F4 的 representative：reset=none，永久免费）。
+	"zhipu": {
+		ID:      "zhipu",
+		Kind:    KindOpenAICompat,
+		Quota:   QuotaMetered,
+		BaseURL: "https://open.bigmodel.cn/api/paas/v4",
+		Models:  []string{"glm-4.7-flash", "glm-4.6v-flash"},
+		Notes:   "GLM-4.7-Flash 全免费（200K）；另有 /api/anthropic 与 Responses 端点",
+		Free: &FreeSpec{
+			Form:       FreePermanent,
+			ResetKind:  ResetNone,
+			Limits:     FreeLimits{}, // 官方价目页只写「免费」，未给 RPM/TPM → 未知（社区实测约 1 req/s，不写进契约）
+			VerifiedAt: "2026-11-30",
+			Notes:      "GLM-4.7-Flash / GLM-4.6V-Flash 永久免费；需实名；新用户另有 2000 万 tokens 赠额",
+		},
+	},
+	// 腾讯 TokenHub（旧混元平台 2026-09-30 已下线，官方迁移目标就是这里）。
+	// OpenAI 兼容 base_url 见下线公告；免费包按模型发放、需在控制台开「免费体验」。
+	"tokenhub": {
+		ID:      "tokenhub",
+		Kind:    KindOpenAICompat,
+		Quota:   QuotaMetered,
+		BaseURL: "https://tokenhub.tencentmaas.com/v1",
+		Models:  []string{"hy3-preview"},
+		Notes:   "新用户免费包按模型发（50 万 / 100 万 tokens，90 天，活动截至 2026-12-31）；模型 id 以控制台为准",
+		Free: &FreeSpec{
+			Form:       FreeGrant,
+			ResetKind:  ResetOneShot,
+			Limits:     FreeLimits{},
+			VerifiedAt: "2026-11-30",
+			Notes:      "每个主账号限领一次；HY 2.0 / GLM-5 / Deepseek / kimi 等各自独立额度",
+		},
+	},
+	// 阿里云百炼（OpenAI 兼容模式）。每模型独立 100 万 tokens，90 天，需实名，
+	// 仅华北2（北京）地域享免费额度；用完即停开关默认关，务必先开（防自动转按量扣费）。
+	"bailian": {
+		ID:      "bailian",
+		Kind:    KindOpenAICompat,
+		Quota:   QuotaMetered,
+		BaseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+		Models:  []string{"qwen3.7-flash", "qwen3.8-flash"},
+		Notes:   "每模型 100 万 tokens / 90 天；需实名；仅北京地域；先开「免费额度用完即停」",
+		Free: &FreeSpec{
+			Form:       FreeGrant,
+			ResetKind:  ResetOneShot,
+			Limits:     FreeLimits{},
+			VerifiedAt: "2026-11-30",
+			Notes:      "额度按模型独立计算、不互通；快照版与别名各算一份",
+		},
+	},
 }
 
-// LookupPreset 返回预设副本（Models 切片复制，调用方可安全覆盖）。
+// LookupPreset 返回预设副本（Models 切片与 Free 指针都复制，调用方可安全覆盖——
+// 共享 *FreeSpec 会让调用方的改动悄悄影响下一次查表）。
 func LookupPreset(id string) (Preset, bool) {
 	p, ok := Presets[id]
 	if !ok {
 		return Preset{}, false
 	}
 	p.Models = append([]string(nil), p.Models...)
+	if p.Free != nil {
+		f := *p.Free
+		p.Free = &f
+	}
 	return p, true
 }

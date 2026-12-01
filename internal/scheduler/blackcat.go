@@ -54,7 +54,15 @@ func (s *Scheduler) RunBlackcatNow() {
 		if need <= 0 {
 			continue
 		}
-		ok, err := s.cfg.Upstream.RunNightChats(a, int(need))
+		// F5：夜猫子是**真实模型对话**（唯一真正烧额度的探测族），耗时与失败必须
+		// 记账；本轮花掉多少 credits 仍是 unknown（调度器读不到账单/前后余额），
+		// 故只记 attempts/failures/latency，成本字段由账本省略而不是写 0。
+		var ok int64
+		err = s.probeDo(taskBlackcat.String(), a, func() error {
+			var runErr error
+			ok, runErr = s.cfg.Upstream.RunNightChats(a, int(need))
+			return runErr
+		})
 		if err != nil {
 			log.Printf("blackcat %s: %d/%d 完成，中断: %v", logfmt.Label(a.UID, a.Nickname), ok, need, err)
 			continue

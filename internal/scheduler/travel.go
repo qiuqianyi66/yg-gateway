@@ -78,7 +78,9 @@ func (s *Scheduler) RunTravelNow() {
 
 // travelOne 单账号单趟状态机：查有无猫 + 查状态 + 最多一个动作，不轮询不等待。
 func (s *Scheduler) travelOne(a *auth.Auth) {
-	buddy, err := s.cfg.Upstream.BuddyInfo(a)
+	buddy, err := probeVal(s, taskTravel.String(), a, func() (*upstream.Buddy, error) {
+		return s.cfg.Upstream.BuddyInfo(a)
+	})
 	if err != nil {
 		log.Printf("travel %s: buddy-info: %v", logfmt.Label(a.UID, a.Nickname), err)
 		return
@@ -87,7 +89,9 @@ func (s *Scheduler) travelOne(a *auth.Auth) {
 		s.travelAdopt(a)
 		return
 	}
-	ts, err := s.cfg.Upstream.TravelStatus(a)
+	ts, err := probeVal(s, taskTravel.String(), a, func() (*upstream.TravelState, error) {
+		return s.cfg.Upstream.TravelStatus(a)
+	})
 	if err != nil {
 		log.Printf("travel %s: status: %v", logfmt.Label(a.UID, a.Nickname), err)
 		return
@@ -110,7 +114,7 @@ func (s *Scheduler) travelDepart(a *auth.Auth, ts *upstream.TravelState) {
 		log.Printf("travel %s: skip (daily limit reached)", logfmt.Label(a.UID, a.Nickname))
 		return
 	}
-	if err := s.cfg.Upstream.TravelDepart(a, travelLocationID); err != nil {
+	if err := s.probeDo(taskTravel.String(), a, func() error { return s.cfg.Upstream.TravelDepart(a, travelLocationID) }); err != nil {
 		log.Printf("travel %s: depart: %v", logfmt.Label(a.UID, a.Nickname), err)
 		return
 	}
@@ -123,7 +127,9 @@ func (s *Scheduler) travelClaim(a *auth.Auth, ts *upstream.TravelState) {
 		log.Printf("travel %s: claim skipped (arrived but no record_id)", logfmt.Label(a.UID, a.Nickname))
 		return
 	}
-	reward, err := s.cfg.Upstream.TravelClaim(a, ts.RecordID)
+	reward, err := probeVal(s, taskTravel.String(), a, func() (int64, error) {
+		return s.cfg.Upstream.TravelClaim(a, ts.RecordID)
+	})
 	if err != nil {
 		log.Printf("travel %s: claim record=%d: %v", logfmt.Label(a.UID, a.Nickname), ts.RecordID, err)
 		return
@@ -143,16 +149,18 @@ func (s *Scheduler) travelAdopt(a *auth.Auth) {
 		return
 	}
 	// 前置：解锁 first_buddy 任务（幂等；失败不阻塞，让 buddy/first 按既有错误路径暴露）。
-	if err := s.cfg.Upstream.ReportChatActivity(a, fmt.Sprintf("wb2api-adopt-%d", time.Now().UnixMilli()), ""); err != nil {
+	if err := s.probeDo(taskTravel.String(), a, func() error {
+		return s.cfg.Upstream.ReportChatActivity(a, fmt.Sprintf("wb2api-adopt-%d", time.Now().UnixMilli()), "")
+	}); err != nil {
 		log.Printf("travel %s: adopt preflight report: %v", logfmt.Label(a.UID, a.Nickname), err)
 	} else {
 		time.Sleep(adoptReportGap) // 给上游事件处理留时间（对齐脚本实测的 1.05s 间隔口径）
 	}
-	if err := s.cfg.Upstream.BuddyAgreement(a); err != nil {
+	if err := s.probeDo(taskTravel.String(), a, func() error { return s.cfg.Upstream.BuddyAgreement(a) }); err != nil {
 		log.Printf("travel %s: agreement: %v", logfmt.Label(a.UID, a.Nickname), err)
 		return
 	}
-	err := s.cfg.Upstream.BuddyFirst(a)
+	err := s.probeDo(taskTravel.String(), a, func() error { return s.cfg.Upstream.BuddyFirst(a) })
 	switch {
 	case err == nil:
 		log.Printf("travel %s: adopt ok (+300 credits)", logfmt.Label(a.UID, a.Nickname))

@@ -88,6 +88,13 @@ type GuardrailStats struct {
 	WarnTokens int64 `json:"warn_tokens,omitempty"`
 	MaxTokens  int64 `json:"max_tokens,omitempty"`
 	SessionRPM int   `json:"session_rpm,omitempty"`
+
+	// F7：从对照样本学到的**估算修正倍率**（upstream/est 的中位数，clamp [0.5,2]）。
+	// nil = 样本不足（< guardrailCalibrationMin），键随 omitempty 消失 —— 未知不写 1.0，
+	// 否则下游会把「没校准」读成「已校准且倍率为 1」。
+	CalibrationFactor *float64 `json:"calibration_factor,omitempty"`
+	// CalibrationNeed 还差几条样本才能给出倍率；已可给出时省略。
+	CalibrationNeed int `json:"calibration_need,omitempty"`
 }
 
 // guardrailCalibrationMax 对照样本上限（FIFO，防无限增长）。
@@ -237,6 +244,7 @@ func (g *Guardrail) Snapshot() GuardrailStats {
 	cp.Calibration = append([]GuardrailSample(nil), g.stats.Calibration...)
 	cp.EstVsUpstream = ratioSummary(cp.Calibration)
 	cp.Samples = len(cp.Calibration)
+	cp.CalibrationFactor, cp.CalibrationNeed = calibrationFactor(cp.Calibration)
 	cp.WarnTokens = g.warnTokens
 	cp.MaxTokens = g.maxTokens
 	cp.SessionRPM = g.sessionRPM
@@ -244,7 +252,6 @@ func (g *Guardrail) Snapshot() GuardrailStats {
 }
 
 // ratioSummary 把 20 条对照样本压成中位/极值比率（est/upstream）。
-// 无可比样本（upstream ≤ 0 已被 RecordCalibration 挡掉）时返回 nil，键随 omitempty 消失。
 func ratioSummary(samples []GuardrailSample) *GuardrailRatio {
 	if len(samples) == 0 {
 		return nil
@@ -277,6 +284,44 @@ func ratioSummary(samples []GuardrailSample) *GuardrailRatio {
 		Min:    math.Round(ratios[0]*100) / 100,
 		Max:    math.Round(ratios[len(ratios)-1]*100) / 100,
 	}
+}
+
+// guardrailCalibrationMin 能给出倍率所需的最小样本数。
+// 20 条 FIFO 里只留 20，故门槛取 10：既不让 2 条噪声决定倍率，也不要求满窗。
+const guardrailCalibrationMin = 10
+
+// calibrationFactor 从对照样本算估算修正倍率 = median(upstream/est)，clamp [0.5, 2]。
+//
+// 返回 (nil, 还差几条) 表示**未知**：样本不足时不做任何假设，调用方按 omitempty 省略，
+// 禁止回落成 1.0（那会把「没校准」伪装成「校准过且准」）。
+//
+// 为什么只在 /status 暴露而不自动作用于判定：est 是安全侧（宁高勿漏，340 条真机样本
+// 没有一条低估），自动缩放会让 413 边界随最近 20 条样本漂移——判定线必须是稳定的，
+// 校准值只用于「人看偏差、决定要不要改系数」。要真改系数，走一次 PRD + 真机对照。
+func calibrationFactor(samples []GuardrailSample) (*float64, int) {
+	ratios := make([]float64, 0, len(samples))
+	for _, s := range samples {
+		if s.Est <= 0 || s.Upstream <= 0 {
+			continue
+		}
+		ratios = append(ratios, float64(s.Upstream)/float64(s.Est))
+	}
+	if len(ratios) < guardrailCalibrationMin {
+		return nil, guardrailCalibrationMin - len(ratios)
+	}
+	sort.Float64s(ratios)
+	med := ratios[len(ratios)/2]
+	if len(ratios)%2 == 0 {
+		med = (ratios[len(ratios)/2-1] + ratios[len(ratios)/2]) / 2
+	}
+	if med < 0.5 {
+		med = 0.5
+	}
+	if med > 2 {
+		med = 2
+	}
+	v := math.Round(med*100) / 100
+	return &v, 0
 }
 
 // applyGuardrail 在 chatCompletions 阶段②（deriveSessionKeys）之后、阶段③（提示词

@@ -84,6 +84,44 @@ func TestNormalizeProvidersPresetCerebras(t *testing.T) {
 	}
 }
 
+// TestNormalizeProvidersFreePresets 免费额度三家（qiniu / xfyun / zhipu）走的是
+// 现有 preset 展开路径：只给 preset + api_key 就必须能把 id/kind/quota/base/models 填全，
+// 否则「白嫖」在第一跳（配置解析）就断了。
+func TestNormalizeProvidersFreePresets(t *testing.T) {
+	want := map[string]struct {
+		base   string
+		models int
+	}{
+		"qiniu":    {"https://api.qnaigc.com/v1", 4},
+		"xfyun":    {"https://maas-api.cn-huabei-1.xf-yun.com/v2", 1},
+		"zhipu":    {"https://open.bigmodel.cn/api/paas/v4", 2},
+		"tokenhub": {"https://tokenhub.tencentmaas.com/v1", 1},
+		"bailian":  {"https://dashscope.aliyuncs.com/compatible-mode/v1", 2},
+	}
+	for id, w := range want {
+		raw := `{"providers":[{"preset":"` + id + `","api_key":"sk-test","enabled":true}]}`
+		c, err := ParseConfig([]byte(raw))
+		if err != nil {
+			t.Fatalf("%s preset 应通过：%v", id, err)
+		}
+		p := c.Providers[0]
+		if p.ID != id || p.Kind != "openai_compat" || p.Quota != "metered" {
+			t.Errorf("%s 字段未展开: %+v", id, p)
+		}
+		if p.BaseURL != w.base || len(p.Models) != w.models {
+			t.Errorf("%s base/models = %q/%v want %q/%d", id, p.BaseURL, p.Models, w.base, w.models)
+		}
+		if p.APIKey != "sk-test" {
+			t.Errorf("%s 凭证应只来自配置: %q", id, p.APIKey)
+		}
+	}
+	// 同一 preset 配两条 → 同一个 ID 冲突，必须 fail fast（否则选号会打错 key）。
+	dup := `{"providers":[{"preset":"qiniu","enabled":true},{"preset":"qiniu","enabled":true}]}`
+	if _, err := ParseConfig([]byte(dup)); err == nil {
+		t.Error("重复 preset 应因 id 冲突报错")
+	}
+}
+
 func TestNormalizeProvidersUnknownPreset(t *testing.T) {
 	raw := `{"providers":[{"preset":"nope","enabled":false}]}`
 	if _, err := ParseConfig([]byte(raw)); err == nil {

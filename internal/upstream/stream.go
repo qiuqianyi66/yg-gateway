@@ -44,8 +44,20 @@ type StreamOption func(*streamOptions)
 
 type streamOptions struct {
 	onErrorFrame func(payload string)
-	markup       *MarkupRepair
-	keepAlive    time.Duration
+	// onToolCall 每识别到一个工具调用回调一次（P1-1 计数挂载点）：只读旁路，
+	// 不改写出站字节。
+	onToolCall func(name string)
+	markup     *MarkupRepair
+	keepAlive  time.Duration
+}
+
+// WithToolCallObserver 注册工具调用观察者（每个 tool call 回调一次 name）。
+//
+// 为什么挂在 writeChunk 而不是出口：name 只在**首片**出现，后续分片会被
+// stripToolCallNames 删掉（见 writeChunk 注释）——放在出口就只能看到分片，
+// 数不出调用次数。观察者只读，不改报文（R8 零改动）。
+func WithToolCallObserver(fn func(name string)) StreamOption {
+	return func(o *streamOptions) { o.onToolCall = fn }
 }
 
 // WithMarkupRepair 注册「模型原生工具调用标记」修复器（见 dsml.go）。
@@ -129,6 +141,9 @@ type streamRun struct {
 	// toolCallSeen 记录 delta.tool_calls 里已发过首片的 index，供逐 chunk 透传时
 	// 收敛 name 为「每 index 一次」（对齐 OpenAI 官方流）。
 	toolCallSeen map[int]bool
+
+	// toolNameSeen P1-1 观察者去重：同一 index 只在首片回调一次（分片里 name 可能重复）。
+	toolNameSeen map[int]bool
 
 	// firstID 透传流的消息级 id 基准：缓存首个非空上游 id，后续帧缺失/空串时复用
 	// （issue #35：同一条 SSE 消息所有帧共用一个真实 id，后台按 id 归并；此前中间帧
@@ -291,11 +306,60 @@ func (s *streamRun) writeRaw(payload string) error {
 	return s.writeSSE(payload)
 }
 
+// noteToolCalls P1-1：把本帧里「首片带 name」的工具调用回调给观察者。
+// 去重口径与 stripToolCallNames 一致（per index 一次）；空 name 不回调（未知不猜）。
+func (s *streamRun) noteToolCalls(obj map[string]any) {
+	if s.o.onToolCall == nil {
+		return
+	}
+	chs, ok := obj["choices"].([]any)
+	if !ok {
+		return
+	}
+	for _, ci := range chs {
+		c, _ := ci.(map[string]any)
+		if c == nil {
+			continue
+		}
+		d, _ := c["delta"].(map[string]any)
+		if d == nil {
+			continue
+		}
+		tcs, _ := d["tool_calls"].([]any)
+		for _, tci := range tcs {
+			tc, _ := tci.(map[string]any)
+			if tc == nil {
+				continue
+			}
+			idxF, ok := tc["index"].(float64)
+			if !ok {
+				continue
+			}
+			idx := int(idxF)
+			if s.toolNameSeen[idx] {
+				continue
+			}
+			fn, _ := tc["function"].(map[string]any)
+			name, _ := fn["name"].(string)
+			if name == "" {
+				continue
+			}
+			if s.toolNameSeen == nil {
+				s.toolNameSeen = map[int]bool{}
+			}
+			s.toolNameSeen[idx] = true
+			s.o.onToolCall(name)
+		}
+	}
+}
+
 // writeChunk 把一个 chunk 对象按规范白名单重建后写出并 flush，同时维护三件跨帧
 // 状态：tool_calls name 收敛（每 index 仅首片带 name）、消息 id 续传、以及上游
 // 已用过的最大 tool_call index（供标记修复接续编号）。
 // fallback 是规范化失败时的兜底原文（与修复前「marshal 失败即原样透传」一致）。
 func (s *streamRun) writeChunk(obj map[string]any, fallback string) error {
+	// P1-1：在 name 被收敛删除**之前**回调观察者（每 index 一次），否则只能看到首片。
+	s.noteToolCalls(obj)
 	// 先按 index 收敛 tool_calls name（每 index 仅首片保留，后续分片删 name 键），再规范化透传。
 	stripToolCallNames(obj, s.toolCallSeen)
 	// id 续传：首帧非空真实 id 缓存；后续帧缺 id / 空 id 一律用缓存值，

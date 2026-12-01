@@ -99,6 +99,16 @@
 
 ---
 
+## G. 2026-11-28（免费额度重定位）
+
+| REQ | 主题 | 状态 / 落点 |
+|---|---|---|
+| [free-quota-first-2026-11-28](prd/REQ-free-quota-first-2026-11-28.md) | 免费额度一等公民（产品重定位与需求分析） | 🟡 定位层已被 station-v2 取代；保留为额度层实现契约 |
+| [compute-station-2026-11-28](prd/REQ-compute-station-2026-11-28.md) | 个人算力工作站（领→接→管→跑→证 闭环） | 🟡 已被 station-v2 取代；保留为 M1–M6 模块附录 |
+| [station-v2-2026-11-28](prd/REQ-station-v2-2026-11-28.md) | agent 办不到的那一层（七缺口 G1–G7 + 供给/任务台/三平面） | 🟢 **唯一权威 PRD**（v2.1 2026-11-29 重定位）；门 1 计划 `plans/2026-11-29-station-v2-gaps.md` **待批准** |
+
+---
+
 ## 待办 / 不做（不在本索引「已落地」内）
 
 - [reqlog-kind-2026-10-26](prd/REQ-reqlog-kind-2026-10-26.md)：reqlog 加 kind 维度

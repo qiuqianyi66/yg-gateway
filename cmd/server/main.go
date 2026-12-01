@@ -201,8 +201,10 @@ func main() {
 	defer rec.Stop()
 	log.Printf("[usage] 逐请求用量记录已启用: %s (%s)", usagePath, rec.Describe())
 
-	// 进程级观测单例（延迟/TTFB/错误分类/放大率/慢请求/未知注册表），见 main_observability.go。
+	// 进程级观测单例（延迟/TTFB/错误分类/放大率/慢请求/未知注册表/探测账本），见 main_observability.go。
 	obs := buildObservability(p)
+	// 探测账本注入调度器（F5）：scheduler 只认 ProbeSink 接口，不反向依赖 metrics。
+	sch.SetProbeSink(obs.probes)
 
 	// 外发告警 + 运维 agent（REQ-opsagent / ADR-017）：二者共用 notifier（去重窗口
 	// 一致）；agent 实例传给面板（nil = 未启用，面板有引导态）。enabled=false 时

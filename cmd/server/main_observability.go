@@ -16,6 +16,14 @@ type observability struct {
 	attempts *metrics.AttemptsStats
 	slowReqs *metrics.Counter
 	unknown  *unknown.Registry
+	// probes 调度探测账本（F5）：按「任务族 × 通道」累计自动任务的探测次数/
+	// 失败/耗时。由 scheduler.SetProbeSink 与 server.Config.Probes 共享同一实例。
+	probes *metrics.ProbeLedger
+	// tokens 按 agent_kind 的 token/缓存命中账本（P0）：/status 只有最近窗口，
+	// 这组计数器给 Prometheus 时间序列；由 server.Config.Tokens 持有同一个实例。
+	tokens *metrics.TokenLedger
+	// tools 工具调用计数（P1-1）：只数名字，供 /metrics 看「哪个工具在被反复调用」。
+	tools *metrics.ToolLedger
 }
 
 // buildObservability 构造观测单例并接好未知条目注册表。
@@ -35,6 +43,9 @@ func buildObservability(p *pool.Pool) *observability {
 		attempts: metrics.NewAttemptsStats(),
 		slowReqs: metrics.NewCounter(),
 		unknown:  unknown.NewRegistry(),
+		probes:   metrics.NewProbeLedger(),
+		tokens:   metrics.NewTokenLedger(),
+		tools:    metrics.NewToolLedger(),
 	}
 	// 未知条目注册表（AGENTS.md「Unknown 消解纪律」）：把「某号某模型成本未知」
 	// 这类可消解的事实变成一等公民实体——登记时写明还需要什么，实测 credit 时

@@ -365,6 +365,9 @@ YG Gateway 把 CodeBuddy 账号池包装成一个 OpenAI / Anthropic 兼容端�
 - **provider 账号怎么进池**：两种形态。① 只配 `providers[].api_key`：启动时自动建一个内存账号（`provider:<id>`），无需 `auths/` 文件；② 多 key / 多账号：往 `auths/` 放账号文件，如 `auths/ark-1.json`：`{"provider":"ark","api_key":"sk-xxx","account":{"uid":"ark-1"}}`。API Key 认证，**不需要 OAuth 登录**（无 accessToken 也可解析）。
 - **凭证优先级**：账号文件里的 `api_key` 优先；没写才回退 `config.providers[].api_key`（一个 key 供多号共享的简化形态）。
 - **预设**：`preset: "cerebras"` 会填 `id/kind/quota/base_url/models`，显式字段仍可覆盖。Cerebras 有 Free Trial / 免费额度，但**不是无限免费**：官方 rate limits 按模型限制 RPM/TPM（如 `gpt-oss-120b` 5 RPM / 30K TPM），模型名和额度会变，启用前用 `/v1/models` 或[官方 rate limits](https://inference-docs.cerebras.ai/support/rate-limits)（2026-11-26 核对）确认。
+- **免费额度预设（2026-11-30 核对，均未带 key 实测过真实额度）**：`qiniu`（`https://api.qnaigc.com/v1`，赠送形额度、每日 00:00 重置，免费模型 2026-11-30 实拉有 4 个：`qiniu/conatus-free`、`z-ai/glm-4.5-air-free`、`moonshotai/kimi-k3-free`、`nvidia/nemotron-3-ultra-550b-a55b0-free`，截止日存在 11-30 / 12-31 两套口径需每天复核）、`xfyun`（`https://maas-api.cn-huabei-1.xf-yun.com/v2`，`spark-x2.6`，赠送形、一次性领取不重置）、`zhipu`（`https://open.bigmodel.cn/api/paas/v4`，`glm-4.7-flash` / `glm-4.6v-flash`，永久形，RPM 30）。它们的 `free` 字段里 RPM/TPM/日请求数**没给的保持未知（键省略），不写 0**。
+- **国产大厂免费额度的可接性（2026-11-30 核对，均未带 key 实测）**：`tokenhub`（腾讯，`https://tokenhub.tencentmaas.com/v1`；旧混元平台已于 2026-09-30 下线，官方迁移目标就是它；免费包按模型发 50 万 / 100 万 tokens、90 天，活动截至 2026-12-31）、`bailian`（阿里，`https://dashscope.aliyuncs.com/compatible-mode/v1`；每模型 100 万 tokens、90 天，需实名、仅华北2 北京地域，务必先开「免费额度用完即停」）。两家的 `/v1/models` 无 key 均返回 401（端点可达，只差凭证）。
+- **不能"反代"的两类**：华为云 MaaS 有免费额度（每个预置模型 200 万 tokens），但调用域名按服务单独下发（`infer-modelarts-<region>...`），**没有统一 base_url**，只能按控制台给的地址显式配置；OrcaTerm 是终端产品内置的 AI 助手（基础版约 20 次/日），**没有公开 API**，反代它等于拿网页会话冒充接口，既不稳定也违反服务条款，不做。
 - **不会串池**：provider 账号不进 credits 加权；CodeBuddy 账号也不会被误派到 provider 端点。
 - **面板**：账号卡显示 provider 徽标，顶部汇总条给出每个 provider 的账号数与启用状态。
 

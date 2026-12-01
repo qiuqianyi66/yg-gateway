@@ -14,6 +14,7 @@ import (
 	"yg-gateway/internal/auth"
 	"yg-gateway/internal/logfmt"
 	"yg-gateway/internal/pkg/timex"
+	"yg-gateway/internal/upstream"
 )
 
 // RunStreakBonusNow 对所有可用账号执行连登兑换 + 抽奖（幂等：locked/无次数自动跳过）。
@@ -42,14 +43,20 @@ func (s *Scheduler) streakBonusAccount(a *auth.Auth) {
 	// 0. 补签保连登：昨日漏签且有补签卡则补上（连续天数一断就要重攒 7 天）。
 	s.makeupYesterday(a)
 	// 0.5 礼包/补偿（每号一次，无则业务错误静默跳过）。
-	if credit, err := s.cfg.Upstream.ClaimGift(a); err == nil {
+	if credit, err := probeVal(s, taskGrowth.String(), a, func() (int64, error) {
+		return s.cfg.Upstream.ClaimGift(a)
+	}); err == nil {
 		log.Printf("streak-bonus %s: 🎊 新手礼包 +%dc", logfmt.Label(a.UID, a.Nickname), credit)
 	}
-	if credit, err := s.cfg.Upstream.ClaimCompensation(a); err == nil {
+	if credit, err := probeVal(s, taskGrowth.String(), a, func() (int64, error) {
+		return s.cfg.Upstream.ClaimCompensation(a)
+	}); err == nil {
 		log.Printf("streak-bonus %s: 🎊 补偿领取 +%dc", logfmt.Label(a.UID, a.Nickname), credit)
 	}
 
-	full, err := s.cfg.Upstream.GrowthStreakFull(a)
+	full, err := probeVal(s, taskGrowth.String(), a, func() (*upstream.StreakFull, error) {
+		return s.cfg.Upstream.GrowthStreakFull(a)
+	})
 	if err != nil {
 		log.Printf("streak-bonus %s: %v", logfmt.Label(a.UID, a.Nickname), err)
 		return
@@ -64,7 +71,7 @@ func (s *Scheduler) streakBonusAccount(a *auth.Auth) {
 		if status == "locked" || status == "claimed" {
 			continue
 		}
-		if err := s.cfg.Upstream.GrowthRedeemTier(a, tier.Tier); err != nil {
+		if err := s.probeDo(taskGrowth.String(), a, func() error { return s.cfg.Upstream.GrowthRedeemTier(a, tier.Tier) }); err != nil {
 			// 未解锁（403）属预期，静默；其余记日志。
 			log.Printf("streak-bonus %s: redeem %s: %v", logfmt.Label(a.UID, a.Nickname), tier.Tier, err)
 			continue
@@ -73,13 +80,17 @@ func (s *Scheduler) streakBonusAccount(a *auth.Auth) {
 			a.UID, tier.Tier, tier.Credit, tier.Energy, tier.Cards, tier.Chances)
 	}
 	// 抽奖：按当前 chances 全抽完（兑换刚发的次数已在服务端累加）。
-	chances, err := s.cfg.Upstream.LotteryChances(a)
+	chances, err := probeVal(s, taskGrowth.String(), a, func() (int, error) {
+		return s.cfg.Upstream.LotteryChances(a)
+	})
 	if err != nil {
 		log.Printf("streak-bonus %s: lottery summary: %v", logfmt.Label(a.UID, a.Nickname), err)
 		return
 	}
 	for i := 0; i < chances; i++ {
-		raw, err := s.cfg.Upstream.LotteryDraw(a)
+		raw, err := probeVal(s, taskGrowth.String(), a, func() (json.RawMessage, error) {
+			return s.cfg.Upstream.LotteryDraw(a)
+		})
 		if err != nil {
 			log.Printf("streak-bonus %s: draw: %v", logfmt.Label(a.UID, a.Nickname), err)
 			return
@@ -103,16 +114,20 @@ func compactJSON(raw json.RawMessage) string {
 // makeupYesterday 昨日漏签且有补签卡时自动补签（保住连登连续天数）。
 // 无卡 / 无漏签 / 查询失败均静默（不影响主流程）。
 func (s *Scheduler) makeupYesterday(a *auth.Auth) {
-	missed, err := s.cfg.Upstream.HeatmapYesterdayMissed(a)
+	missed, err := probeVal(s, taskGrowth.String(), a, func() (bool, error) {
+		return s.cfg.Upstream.HeatmapYesterdayMissed(a)
+	})
 	if err != nil || !missed {
 		return
 	}
-	full, err := s.cfg.Upstream.GrowthStreakFull(a)
+	full, err := probeVal(s, taskGrowth.String(), a, func() (*upstream.StreakFull, error) {
+		return s.cfg.Upstream.GrowthStreakFull(a)
+	})
 	if err != nil || full.MakeupCards.Balance <= 0 {
 		return
 	}
 	yesterday := timex.Date(time.Now().AddDate(0, 0, -1))
-	if err := s.cfg.Upstream.UseMakeupCard(a, yesterday); err != nil {
+	if err := s.probeDo(taskGrowth.String(), a, func() error { return s.cfg.Upstream.UseMakeupCard(a, yesterday) }); err != nil {
 		log.Printf("streak-bonus %s: 补签 %s 失败: %v", logfmt.Label(a.UID, a.Nickname), yesterday, err)
 		return
 	}

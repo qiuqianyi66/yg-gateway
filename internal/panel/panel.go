@@ -439,6 +439,13 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 	// 前端对企业号不渲染「签到」按钮；此处是 API 侧防御（外部脚本/旧缓存前端仍可能调用）。
 	if a.IsEnterprise() {
 		checkinMsg = "企业账号无签到体系（已跳过签到，仅刷新额度）"
+	} else if a.IsGlobal() {
+		// global 无 CN 签到体系：`POST /v2/billing/meter/daily-checkin` 恒 400 code 10001
+		// 「签到活动未开启或已过期」（生产日志实测 8 次空转，每次都是一次白打的上游请求）。
+		// 与 scheduler（scheduler.go:580 D4 门控）、login.go、import.go 同口径：不发起签到。
+		// 这里**刻意不补调**注册激活 / trial 领取——那两条在登录与导入路径已覆盖，
+		// 手动点签到时再打两次上游只会放大风控面（trial 也有 `cmd/trial` 批量入口）。
+		checkinMsg = "global 账号无签到体系（已跳过签到，仅刷新额度；补血走 trial 领取）"
 	} else if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
 		checkinMsg = err.Error() // "今天已签到"等业务错误照常查余额
 		// 幂等拒绝同样是「今日已签」，标记后按钮显示「已签」。
