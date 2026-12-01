@@ -6,7 +6,8 @@
   "scripts": {
     "build:server": "node scripts/ps-run.mjs scripts/build-server.ps1",
     "test": "npm run build:server && playwright test",
-    "test:headed": "npm run build:server && playwright test --headed"
+    "test:headed": "npm run build:server && playwright test --headed",
+    "test:prod": "playwright test --config playwright.prod.config.ts"
   },
   "devDependencies": {
     "@playwright/test": "^1.49.0"
