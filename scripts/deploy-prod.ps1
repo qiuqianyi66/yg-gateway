@@ -341,6 +341,28 @@ function Copy-WithRetry([string]$src, [string]$dst, [int]$timeoutSec = 10) {
     return $lastErr
 }
 
+# 改名替换**同样**需要重试，理由与 Copy 不同但一样机械：目标 exe 若还被「正在退出的
+# 旧实例 / 残留 launcher」握着，且那个句柄不带 FILE_SHARE_DELETE，MoveFileEx 会返回
+# ERROR_ALREADY_EXISTS —— PowerShell 5.1 把它译成
+# "Cannot create a file when that file already exists."（受控实验复现：同目录下目标被
+# 独占打开时，Move-Item -Force 就是这个文案）。这句话读起来像"路径写错"，实际是
+# "目标还在被占用"，于是 2026-12-01 agent-p1 换版停在第 3/6 步、白白回滚一次。
+# 纪律同 Copy：只等句柄释放，不改判据；超时仍然失败并返回原始错误文案。
+function Move-WithRetry([string]$src, [string]$dst, [int]$timeoutSec = 20) {
+    $deadline = (Get-Date).AddSeconds($timeoutSec)
+    $lastErr = ''
+    while ((Get-Date) -lt $deadline) {
+        try {
+            Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
+            return ''
+        } catch {
+            $lastErr = $_.Exception.Message
+            Start-Sleep -Milliseconds 400
+        }
+    }
+    return $lastErr
+}
+
 # 换二进制必须走**改名替换**，不能直接覆盖目标名。
 #
 # 为什么（受控实验实测，$env:TEMP\exp-lock2 形态）：坏 exe 的 cmd 会**长期**持有
@@ -353,14 +375,12 @@ function Replace-Binary([string]$src, [string]$dst) {
     $staged = $dst + '.staged'
     $err = Copy-WithRetry $src $staged 20
     if ($err) { return $err }
-    try {
-        Move-Item -LiteralPath $staged -Destination $dst -Force -ErrorAction Stop
-        return ''
-    } catch {
-        $msg = $_.Exception.Message
+    $msg = Move-WithRetry $staged $dst 20
+    if ($msg) {
         Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
         return $msg
     }
+    return ''
 }
 
 function Test-HealthOnce([int]$p) {

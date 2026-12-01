@@ -454,6 +454,67 @@ try {
 }
 
 # --------------------------------------------------------------------------
+Section '场景 F：目标 exe 被独占占着（不给 FILE_SHARE_DELETE）→ 改名替换必须等到释放后成功'
+# --------------------------------------------------------------------------
+# 为什么（2026-12-01 agent-p1 生产换版实测踩到）：第 3/6 步 `Move-Item -Force` 直接撞
+# "Cannot create a file when that file already exists."。受控实验证明这句话的真实含义是
+# 「目标被独占打开、没给 FILE_SHARE_DELETE」，不是「路径写错」；当场的结果是一次回滚。
+# 修法：改名也等待重试（与 Copy-WithRetry 同理，判据不变）。
+# 本场景造「占 3 秒后放开」：
+#   不带重试 → 替换立刻失败（退出码 1）；带重试 → 等到释放，替换成功（退出码 0）。
+# 这条断言就是 Move-WithRetry 的牙齿：删掉重试，本场景会红。
+try {
+    [void](New-Sandbox $GoodExe)
+    $exePath = Join-Path $sandbox 'yg-gateway.exe'
+
+    Start-SandboxInstance 'pre-f'
+    Check ([bool](Get-SandboxListenerPid $port)) '沙箱服务已启动（前置状态：旧版在跑）'
+
+    # 锁持有者必须是**另一个进程**（Start-Job 是子进程），否则部署脚本自己就拿着锁。
+    # 用标记文件确认「锁已拿到」再开始部署：反过来会变成「部署先跑完、锁才拿到」的假绿。
+    $marker = Join-Path $sandbox 'lock-held.marker'
+    $lockJob = Start-Job -ScriptBlock {
+        param($p, $ms, $mk)
+        $fs = [System.IO.File]::Open($p, 'Open', 'Read', 'Read')
+        try {
+            Set-Content -LiteralPath $mk -Value 'held'
+            Start-Sleep -Milliseconds $ms
+        } finally { $fs.Close() }
+    } -ArgumentList $exePath, 3000, $marker
+
+    $waited = 0
+    while (-not (Test-Path -LiteralPath $marker) -and $waited -lt 8000) {
+        Start-Sleep -Milliseconds 100
+        $waited += 100
+    }
+    Check (Test-Path -LiteralPath $marker) '锁持有者已独占目标 exe（前置状态成立）'
+
+    $r = Invoke-Deploy @('-Exe', $GoodExe, '-ProdDir', $sandbox, '-Port', "$port",
+        '-Feature', 'rehearsal-f', '-HealthTimeoutSec', '10', '-MinHealthy', '0', '-SkipSmoke',
+        '-ReportPath', (Join-Path $reports 'report-f.json'), '-LogDir', $sandbox)
+    [void](Wait-Job -Job $lockJob -Timeout 15)
+    Remove-Job -Job $lockJob -Force -ErrorAction SilentlyContinue
+
+    $exitOkF = ($r.ExitCode -eq 0)
+    Check $exitOkF ('退出码 = 0（等到句柄释放后替换成功，不判替换失败），实际 ' + $r.ExitCode)
+    if (-not $exitOkF) { Show-DeployOutput $r 'F 退出码不符' }
+
+    $repF = Join-Path $reports 'report-f.json'
+    if (Test-Path -LiteralPath $repF) {
+        $f = Get-Content -LiteralPath $repF -Raw | ConvertFrom-Json
+        Check ($f.stage -eq 'done') ('报告 stage = done（替换真的发生了），实际 ' + $f.stage)
+        Check ($f.rolled_back -ne $true) '报告 rolled_back 不为 true（没走到回滚）'
+    } else {
+        Check $false '产出了 JSON 报告'
+    }
+
+    Start-Sleep -Seconds 1
+    Check ([bool](Get-SandboxListenerPid $port)) '换版后新实例在跑（端口有监听）'
+} finally {
+    Stop-Sandbox
+}
+
+# --------------------------------------------------------------------------
 Section '结果'
 # --------------------------------------------------------------------------
 if ($failures.Count -gt 0) {
@@ -462,6 +523,6 @@ if ($failures.Count -gt 0) {
     exit 1
 }
 Write-Host ('排练全部通过（执行断言 ' + $script:checkTotal + ' 项，0 失败）：') -ForegroundColor Green
-Write-Host '  A1 非 PE 被预检拒绝且生产零触碰、A2 坏 PE 自动回滚、B 替换生效且不拖死调用方、C DryRun 无副作用、D 停服后替换失败也把旧版拉回来、E -Build 遇到脏工作区在构建前拒绝。' -ForegroundColor Green
+Write-Host '  A1 非 PE 被预检拒绝且生产零触碰、A2 坏 PE 自动回滚、B 替换生效且不拖死调用方、C DryRun 无副作用、D 停服后替换失败也把旧版拉回来、E -Build 遇到脏工作区在构建前拒绝、F 目标被独占时改名重试等到释放后成功。' -ForegroundColor Green
 Write-Host ('报告留档：' + $reports) -ForegroundColor Gray
 exit 0
