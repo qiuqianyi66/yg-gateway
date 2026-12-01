@@ -61,6 +61,33 @@ if ($bad.Count -gt 0) {
     exit 2
 }
 
+# 恒真验收守卫：`cmd /c exit 0` / `echo ...` / `true` 这类命令永远退出 0，
+# 用它当 verify 等于没有判据 —— M0 会变成假绿（交接单最忌的形态）。
+# 策略：逐条告警；**全部**都是恒真则整体拒绝（那说明这份清单没有可判定的验收）。
+function Test-TrivialVerify([string]$cmd) {
+    if (-not $cmd) { return $false }
+    $c = $cmd.Trim()
+    $patterns = @(
+        '^\s*(cmd\s*/\s*c\s+)?exit\s+0\s*$',
+        '^\s*(exit\s+/b\s+0)\s*$',
+        '^\s*echo\b[^;|]*$',
+        '^\s*(true|:)\s*$',
+        '^\s*write-output\b[^;|]*$'
+    )
+    foreach ($p in $patterns) { if ($c -imatch $p) { return $true } }
+    return $false
+}
+$trivial = @()
+foreach ($t in $items) { if (Test-TrivialVerify ([string]$t.verify)) { $trivial += [string]$t.id } }
+if ($trivial.Count -gt 0) {
+    Write-Output ('⚠️ 恒真验收（退出码永远 0，判据无效）：' + ($trivial -join ', '))
+    Write-Output '   把 verify 改成真正能判失败的命令（例：校验产物内容、跑测试、比对字段）。'
+    if ($trivial.Count -eq $items.Count) {
+        Write-Output '   全部任务都是恒真验收 → 整体拒绝：这份清单没有可判定的完成标准。'
+        exit 2
+    }
+}
+
 # 取下游 key（只在内存里用，不打印——R1）
 $apiKey = ''
 if (Test-Path -LiteralPath $Config) {
