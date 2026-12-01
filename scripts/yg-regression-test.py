@@ -471,6 +471,78 @@ def s8_concurrency(key, model):
                    f"池子 healthy={healthy}/{tot}（单号承载，503 是在飞上限不是缺陷）；要看容量判据请先恢复账号")
 
 
+def s9_contract(key, model):
+    """S9 响应契约：只断言**实测过**的 OpenAI 兼容不变量。
+
+    为什么需要：internal/server 是入站侧最常改的包，而 S2/S7 只看状态码与 [DONE]，
+    字段被改坏时状态码照样 200、[DONE] 照样有 —— 客户端却在解析时炸。
+    这里刻意**不**断言 `id` 前缀/`model` 回显格式：实测 id 是 32 位十六进制、model 回显
+    去掉了 `cn:` 前缀与成本后缀，这些是现状而非契约，写死只会制造假红。
+    """
+    print("\n== S9 响应契约（OpenAI 兼容字段）==")
+    st, data, dt, _ = request("/v1/chat/completions", key,
+                             {"model": model, "messages": [{"role": "user", "content": "ping"}],
+                              "max_tokens": 16, "stream": False})
+    if st != 200 or not isinstance(data, dict):
+        check("S9 取到 200 响应", False, f"status={st}")
+        return
+    check("S9 取到 200 响应", True, f"dt={dt:.1f}s")
+
+    need = {"choices", "created", "id", "model", "object", "usage"}
+    missing = need - set(data.keys())
+    check("S9 顶层字段齐备", not missing, f"缺={sorted(missing)}" if missing else "choices/created/id/model/object/usage")
+
+    check("S9 object=chat.completion", data.get("object") == "chat.completion", str(data.get("object")))
+    check("S9 id 非空字符串", isinstance(data.get("id"), str) and len(data.get("id") or "") >= 8,
+          str(data.get("id"))[:12])
+    check("S9 created 是整数", isinstance(data.get("created"), int), str(type(data.get("created")).__name__))
+
+    ch = data.get("choices")
+    ok_ch = isinstance(ch, list) and len(ch) > 0
+    check("S9 choices 非空数组", ok_ch, f"len={len(ch) if isinstance(ch, list) else 'n/a'}")
+    if ok_ch:
+        c0 = ch[0] or {}
+        msg = c0.get("message") or {}
+        check("S9 message.role=assistant", msg.get("role") == "assistant", str(msg.get("role")))
+        check("S9 message.content 是字符串", isinstance(msg.get("content"), str),
+              type(msg.get("content")).__name__)
+        check("S9 finish_reason 已知", c0.get("finish_reason") in
+              ("stop", "length", "content_filter", "tool_calls", "function_call"), str(c0.get("finish_reason")))
+
+    u = data.get("usage") or {}
+    trio = ("prompt_tokens", "completion_tokens", "total_tokens")
+    got = [k for k in trio if isinstance(u.get(k), int)]
+    check("S9 usage 三件套齐全且为整数", len(got) == 3, f"有={got} 全量键={sorted(u.keys())[:6]}…")
+    if len(got) == 3:
+        print(f"  [obs] usage: prompt={u['prompt_tokens']} completion={u['completion_tokens']} "
+              f"total={u['total_tokens']}（附 credit={u.get('credit')}）")
+
+    # 观测（不是断言）：Anthropic 客户端只带 x-api-key 会 401，这是 P0-1 待修项；
+    # 修复后这里应变成 200 —— 届时把本行改成断言即可（不预先写死成"期望 401"）。
+    # 注意：不能走 request() —— 它无条件加 `Authorization: Bearer`，那样"只带 x-api-key"就是假观测
+    # （实测第一次就是这个错误：打印出 200，与手工探针的 401 相矛盾）。这里自己拼请求，只放一个头。
+    import urllib.request as _u
+    import urllib.error as _ue
+    _body = json.dumps({"model": model, "messages": [{"role": "user", "content": "ping"}],
+                        "max_tokens": 8}).encode("utf-8")
+    _req = _u.Request(BASE + "/v1/chat/completions", data=_body, method="POST")
+    _req.add_header("Content-Type", "application/json")
+    _req.add_header("x-api-key", key)          # 只有这一个鉴权头
+    try:
+        with _u.urlopen(_req, timeout=30) as _r:
+            st2, d2 = _r.status, json.loads(_r.read().decode("utf-8"))
+    except _ue.HTTPError as _e:
+        _raw = _e.read().decode("utf-8", "replace")
+        try: d2 = json.loads(_raw)
+        except Exception: d2 = {"_raw": _raw[:120]}
+        st2 = _e.code
+    except Exception as _e:
+        st2, d2 = -1, {"error": str(_e)}
+    code2 = (d2.get("error") or {}).get("code") if isinstance(d2, dict) else None
+    print(f"  [obs] 仅 x-api-key 鉴权（不带 Authorization）: HTTP {st2} code={code2}"
+          f" —— P0-1 待修项；修好后应为 200，届时升级为断言")
+
+
 def main():
     global BASE
     ap = argparse.ArgumentParser()
@@ -556,6 +628,7 @@ def main():
     if "S5" not in skip_with_s4_default: s5_invalid_inputs(key, model)
     if "S6" not in skip_with_s4_default: s6_huge_body(key, model)
     if "S7" not in skip_with_s4_default: s7_stream(key, model)
+    if "S9" not in skip_with_s4_default: s9_contract(key, model)
     if "S8" not in skip_with_s4_default: s8_concurrency(key, model)
     if "S4" not in skip_with_s4_default: s4_session_rpm(key, model)
 
