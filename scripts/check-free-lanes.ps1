@@ -33,18 +33,27 @@ $ErrorActionPreference = "Stop"
 # -SkipHttpErrorCheck 是 PowerShell **7** 的参数。本机只有 Windows PowerShell 5.1（实测
 # 5.1.26100）：带 key 真跑到 4xx/5xx 时，旧写法会抛「找不到参数 SkipHttpErrorCheck」而不是
 # 报状态码 —— 正好把 U3 的验收卡在「拿到 key 那天」。这里用 try/catch 取 Response，5.1/7 一致。
+# UTF-8 两侧都要显式处理（2026-12-01 实测踩过）：① 传字符串 -Body 时 PS 5.1 按 ANSI 编码，
+# 中文与 `×` 会变 `?`；② 响应缺 charset 时 `$r.Content` 按 Latin1 解码，`×` 变 `Ã—`、
+# 中文整段乱码 —— 而本脚本要解析的正是含 `×` 的模型 id。`# ps-utf8-ok` 不适用本文件。
 function Get-Http([string]$uri, [hashtable]$headers, [int]$timeoutSec = 15, [string]$method = 'GET', [string]$body = '') {
     $p = @{ Uri = $uri; Headers = $headers; UseBasicParsing = $true; TimeoutSec = $timeoutSec; Method = $method }
-    if ($body) { $p.Body = $body; $p.ContentType = 'application/json' }
+    if ($body) {
+        $p.Body = [Text.Encoding]::UTF8.GetBytes($body)
+        $p.ContentType = 'application/json; charset=utf-8'
+    }
     try {
         $r = Invoke-WebRequest @p
-        return [pscustomobject]@{ StatusCode = [int]$r.StatusCode; Content = [string]$r.Content }
+        $txt = ''
+        try { $txt = [Text.Encoding]::UTF8.GetString($r.RawContentStream.ToArray()) }
+        catch { $txt = [string]$r.Content }
+        return [pscustomobject]@{ StatusCode = [int]$r.StatusCode; Content = $txt }
     } catch {
         $resp = $_.Exception.Response
         if (-not $resp) { throw }
         $text = ''
         try {
-            $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
+            $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)
             $text = $sr.ReadToEnd()
             $sr.Close()
         } catch { }

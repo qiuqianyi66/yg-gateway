@@ -323,6 +323,7 @@ $utf8Bad = New-Object System.Collections.ArrayList
 $psScripts = @(Get-ChildItem -Path (Join-Path $repoRoot 'scripts') -Filter *.ps1 -File -ErrorAction SilentlyContinue)
 foreach ($f in $psScripts) {
     $n = 0
+    $fileYs = [IO.File]::ReadAllText($f.FullName, [Text.Encoding]::UTF8)
     foreach ($ln in [IO.File]::ReadAllLines($f.FullName, [Text.Encoding]::UTF8)) {
         $n++
         if ($ln -match '^\s*#') { continue }
@@ -332,6 +333,12 @@ foreach ($f in $psScripts) {
         }
         if (($ln -match 'Get-Content') -and ($ln -match '-Raw') -and ($ln -notmatch '-Encoding')) {
             [void]$utf8Bad.Add(("{0}:{1}  Get-Content -Raw 未指定 -Encoding（默认 ANSI，UTF-8 文件会乱码）→ 补 -Encoding UTF8" -f $f.Name, $n))
+        }
+        # 第三条（按文件判定，避免误报）：整个文件既不用 RawContentStream 也不用 StreamReader，
+        # 却直接读 `$r.Content` —— 响应缺 charset 时按 Latin1 解码，`×` 变 `Ã—`、中文整段乱码。
+        # 用 StreamReader(…, UTF8) 的文件（如 deploy-prod.ps1）豁免。
+        if (($ln -match '\.Content') -and ($fileYs -notmatch 'RawContentStream|StreamReader')) {
+            [void]$utf8Bad.Add(("{0}:{1}  直接读 .Content（缺 charset 时按 Latin1 解码）→ 用 RawContentStream + UTF8 或 StreamReader(…, UTF8)" -f $f.Name, $n))
         }
     }
 }
