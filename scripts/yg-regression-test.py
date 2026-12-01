@@ -12,7 +12,8 @@ yg-gateway 生产稳定性回归（worst-case 覆盖版）
   S4  会话 RPM 限流     同 conversationId 连发 N 次 → 期望触发 429（⚠️ 故意打上游冷却，须 --s4 显式开启）
   S5  无效输入族        坏 auth→401；畸形 JSON→400；不存在模型→4xx；空 messages→400
   S6  超大 body         >64MB → 期望 413（body 上限，非 guardrail 拦截）
-  S7  流式完整性        M 次 SSE：期望全部 200 且以 data: [DONE] 收尾
+  S7  流式完整性        M 次 SSE：期望全部 200 且以 data: [DONE] 收尾；另验块结构
+                        （object/id 一致/delta 拼接/finish_reason）
   S8  并发无 panic      8 线程 × 2 请求 → 断言全有响应（不挂死）；5xx 比例另立容量判据，\n                        单号承载时显式 SKIP（不适用 ≠ 通过）
 
 用法：python yg-regression-test.py [-n 健康次数] [--model <模型>] [--skip S4,S8] [--base <url>] [--s4]
@@ -409,6 +410,7 @@ def s6_huge_body(key, model):
 def s7_stream(key, model, n=5):
     print(f"\n== S7 流式 SSE 完整性 {n} 次 ==")
     ok, bad = 0, []
+    first_text = None
     for i in range(n):
         st, text, _, extra = request("/v1/chat/completions", key,
                                      {"model": model, "messages": [{"role": "user", "content": f"stream #{i} 请流式回复"}], "stream": True},
@@ -418,6 +420,8 @@ def s7_stream(key, model, n=5):
             done = text.rstrip().endswith("data: [DONE]")
             if done and lines:
                 ok += 1
+                if first_text is None:
+                    first_text = text
             else:
                 bad.append((i, "missing-DONE"))
         else:
@@ -425,6 +429,37 @@ def s7_stream(key, model, n=5):
     check(f"{n}/{n} SSE 完整", ok == n, f"{ok}/{n}")
     if bad:
         print(f"  bad={bad}")
+
+    # 结构契约（只查第一条流：够用、省输出）。S7 原来只验「有 [DONE]」——object 改名、
+    # delta 缺失、id 每块不一致都能照样通过，而客户端解析会炸。
+    if first_text:
+        chunks, parse_err = [], 0
+        for l in first_text.split("\n"):
+            if not l.startswith("data: "):
+                continue
+            payload = l[6:].strip()
+            if payload == "[DONE]":
+                continue
+            try:
+                chunks.append(json.loads(payload))
+            except Exception:
+                parse_err += 1
+        check("S7 每块都是合法 JSON", parse_err == 0 and bool(chunks), f"chunks={len(chunks)} 坏块={parse_err}")
+        objs = {c.get("object") for c in chunks if isinstance(c, dict)}
+        check("S7 object=chat.completion.chunk", objs == {"chat.completion.chunk"}, str(sorted(x for x in objs if x)))
+        ids = {c.get("id") for c in chunks if isinstance(c, dict)}
+        check("S7 同一条流 id 一致且非空", len(ids) == 1 and all(ids), f"不同 id 数={len(ids)}")
+        joined = ""
+        for c in chunks:
+            ch = c.get("choices") or [{}]
+            joined += ((ch[0] or {}).get("delta") or {}).get("content") or ""
+        check("S7 delta 拼接后非空", bool(joined.strip()), f"len={len(joined)}")
+        fins = []
+        for c in chunks:
+            ch = c.get("choices") or [{}]
+            fins.append((ch[0] or {}).get("finish_reason"))
+        known = [f for f in fins if f in ("stop", "length", "content_filter", "tool_calls", "function_call")]
+        check("S7 至少一块带 finish_reason", bool(known), str(known))
 
 
 def s8_concurrency(key, model):
