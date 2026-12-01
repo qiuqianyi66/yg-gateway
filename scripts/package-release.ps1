@@ -42,7 +42,7 @@ $go = Find-Go
 # 版本号：默认从 cmd/server/main.go 提取 appVersion（与 /overview 透出版本同源，不手抄）。
 if (-not $Version) {
     $main = Join-Path $root 'cmd\server\main.go'
-    $m = Get-Content -LiteralPath $main -Raw
+    $m = Get-Content -LiteralPath $main -Raw -Encoding UTF8
     if ($m -match 'const appVersion = "([^"]+)"') {
         $Version = $matches[1]
     } else {

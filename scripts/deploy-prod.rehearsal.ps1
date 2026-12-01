@@ -225,7 +225,7 @@ try {
     if (-not $exitOk) { Show-DeployOutput $r 'A1 退出码不符' }
 
     if (Test-Path -LiteralPath $report) {
-        $j = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+        $j = Get-Content -LiteralPath $report -Raw -Encoding UTF8 | ConvertFrom-Json
         Check ($j.stage -eq 'rejected-not-pe') ('报告 stage = rejected-not-pe，实际 ' + $j.stage)
         Check ($j.rolled_back -eq $false) '报告 rolled_back = false（根本没换，谈不上回滚）'
         Check ($j.backup_path -eq '') '报告 backup_path 为空'
@@ -271,7 +271,7 @@ try {
     Check $exitOk2 ('退出码 = 2（健康超时后回滚），实际 ' + $r.ExitCode)
     if (-not $exitOk2) { Show-DeployOutput $r 'A2 退出码不符' }
     if (Test-Path -LiteralPath $report) {
-        $j = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+        $j = Get-Content -LiteralPath $report -Raw -Encoding UTF8 | ConvertFrom-Json
         Check ($j.rolled_back -eq $true) '报告 rolled_back = true'
         Check ($j.stage -eq 'rolled-back') ('报告 stage = rolled-back，实际 ' + $j.stage)
         Check ($j.backup_path -and (Test-Path -LiteralPath $j.backup_path)) '备份文件存在（说明确实替换过才回滚）'
@@ -317,7 +317,7 @@ try {
     Check $exitOkB ('退出码 = 0（部署成功），实际 ' + $r.ExitCode + '（-SkipSmoke 时不因冒烟失败）')
     if (-not $exitOkB) { Show-DeployOutput $r 'B 退出码不符' }
     if (Test-Path -LiteralPath $report) {
-        $j = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+        $j = Get-Content -LiteralPath $report -Raw -Encoding UTF8 | ConvertFrom-Json
         Check ($j.health_ok -eq $true) '报告 health_ok = true'
         Check ($j.rolled_back -eq $false) '报告 rolled_back = false'
         Check ($j.skipped_smoke -eq $true) '报告 skipped_smoke = true'
@@ -332,7 +332,7 @@ try {
     Check ((Sha256 $exePath) -eq (Sha256 $newExe)) '沙箱 exe = 传入的新 exe（替换真的发生了）'
     if ($otherHash) { Check ((Sha256 $exePath) -ne $goodHash) '新 exe 与旧 exe 哈希不同（替换可见）' }
     if (Test-Path -LiteralPath $report) {
-        $jb = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+        $jb = Get-Content -LiteralPath $report -Raw -Encoding UTF8 | ConvertFrom-Json
         $headNow = @(git -C $repoRoot rev-parse --short HEAD 2>$null)
         $dirtyNow = @(git -C $repoRoot status --porcelain 2>$null | Where-Object { $_ })
         Check ($jb.git_head -eq [string]$headNow[0]) ('报告记了源码 HEAD（= ' + $headNow[0] + '，产物可追溯）')
@@ -367,7 +367,7 @@ try {
         Check $exitOkE ('工作区不干净（' + $dirtyNow.Count + ' 个文件）→ 退出码 1，实际 ' + $r.ExitCode)
         if (-not $exitOkE) { Show-DeployOutput $r 'E 退出码不符' }
         if (Test-Path -LiteralPath $report) {
-            $e = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+            $e = Get-Content -LiteralPath $report -Raw -Encoding UTF8 | ConvertFrom-Json
             Check ($e.stage -eq 'rejected-dirty-tree') ('报告 stage = rejected-dirty-tree，实际 ' + $e.stage)
             Check ($e.git_dirty -eq $true) '报告 git_dirty = true'
             Check ($e.git_dirty_files -eq $dirtyNow.Count) ('报告 git_dirty_files = ' + $dirtyNow.Count)
@@ -435,7 +435,7 @@ try {
 
     $repD = Join-Path $reports 'report-d.json'
     if (Test-Path -LiteralPath $repD) {
-        $d = Get-Content -LiteralPath $repD -Raw | ConvertFrom-Json
+        $d = Get-Content -LiteralPath $repD -Raw -Encoding UTF8 | ConvertFrom-Json
         Check ($d.stage -ne 'replaced') ('报告 stage 不得写成 replaced（替换并没发生），实际 ' + $d.stage)
         Check ($d.rolled_back -eq $true) '报告 rolled_back = true（已把旧版恢复运行）'
         Check ($d.rollback_failed -eq $false) '报告 rollback_failed = false'
@@ -501,7 +501,7 @@ try {
 
     $repF = Join-Path $reports 'report-f.json'
     if (Test-Path -LiteralPath $repF) {
-        $f = Get-Content -LiteralPath $repF -Raw | ConvertFrom-Json
+        $f = Get-Content -LiteralPath $repF -Raw -Encoding UTF8 | ConvertFrom-Json
         Check ($f.stage -eq 'done') ('报告 stage = done（替换真的发生了），实际 ' + $f.stage)
         Check ($f.rolled_back -ne $true) '报告 rolled_back 不为 true（没走到回滚）'
     } else {

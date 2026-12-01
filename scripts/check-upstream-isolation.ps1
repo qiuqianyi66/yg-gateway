@@ -79,7 +79,7 @@ foreach ($file in $goFiles) {
     }
 
     # 读文件内容
-    $content = Get-Content -LiteralPath $file -Raw -ErrorAction SilentlyContinue
+    $content = Get-Content -LiteralPath $file -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
     if (-not $content) { continue }
 
     # 检查是否包含出站请求调用

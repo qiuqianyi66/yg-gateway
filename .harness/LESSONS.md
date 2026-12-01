@@ -1,4 +1,4 @@
-﻿# LESSONS 索引（一句话+Seen）· 正文按需：lessons/L-NN.md
+# LESSONS 索引（一句话+Seen）· 正文按需：lessons/L-NN.md
 
 > **Seen 计数制**：第 2 次升级为规则或机器检查；Seen≥2 未升级由检项 [7] 判 error；新增记 Seen 1，只记会伪造结论的坑。
 
@@ -16,7 +16,7 @@
 | L-10 | 改文件用定点编辑 | 4 | 规则 CHECKLIST§十 | [L-10](lessons/L-10.md) |
 | L-11 | 测试与改动同提交 | 1 | 规则 | [L-11](lessons/L-11.md) |
 | L-12 | 非 PE 当 exe 卡死 launcher | 1 | deploy-prod | [L-12](lessons/L-12.md) |
-| L-13 | PS 5.1 IWR 非 2xx body 已读掉 | 1 | deploy-prod | [L-13](lessons/L-13.md) |
+| L-13 | PS 5.1 IWR 非 2xx body 已读掉 | 4 | deploy-prod | [L-13](lessons/L-13.md) |
 | L-14 | 占用 exe 覆盖失败，改名替换 | 1 | deploy-prod | [L-14](lessons/L-14.md) |
 | L-15 | 否定断言穷尽证据源 | 2 | 规则 AGENTS | [L-15](lessons/L-15.md) |
 | L-16 | 自评审 PASS≠通过，须独立复审 | 1 | 流程规范§四 | [L-16](lessons/L-16.md) |

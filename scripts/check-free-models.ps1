@@ -52,7 +52,7 @@ function Get-Http([string]$uri, [hashtable]$headers, [int]$timeoutSec = 20, [str
 }
 
 if (-not (Test-Path -LiteralPath $Config)) { Write-Output ('配置读不到：' + $Config); exit 2 }
-$cfg = Get-Content -LiteralPath $Config -Raw | ConvertFrom-Json
+$cfg = Get-Content -LiteralPath $Config -Raw -Encoding UTF8 | ConvertFrom-Json
 $apiKey = [string]$cfg.api_key
 if (-not $apiKey -and $cfg.api_keys) { $apiKey = [string]@($cfg.api_keys)[0].key }
 if (-not $apiKey) { Write-Output '取不到下游 key（config 里没有 api_key / api_keys）'; exit 2 }

@@ -709,7 +709,7 @@ try {
     $pidFile = Join-Path (Join-Path $ProdDir 'data') 'yg-gateway.pid'
     $stopFailed = $false
     if (Test-Path -LiteralPath $pidFile) {
-        $oldPid = (Get-Content -LiteralPath $pidFile -Raw).Trim()
+        $oldPid = (Get-Content -LiteralPath $pidFile -Raw -Encoding UTF8).Trim()
         if ($oldPid) {
             if (Stop-OwnedProcess $oldPid $targetExe 'pid 文件里的进程') { Write-Step ('按 pid 文件停：' + $oldPid) }
             else { $stopFailed = $true }
@@ -800,7 +800,7 @@ try {
     }
 
     # api_key 走正则：生产 config.json 有大小写变体的重复键，ConvertFrom-Json 会抛错
-    $cfgText = Get-Content -LiteralPath $configPath -Raw
+    $cfgText = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8
     $apiKey = ''
     if ($cfgText -match '"api_key"\s*:\s*"([^"]+)"') { $apiKey = $Matches[1] }
     $authHeaders = @{}

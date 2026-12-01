@@ -141,7 +141,7 @@ if (-not (Test-Path $tmplFile)) {
     New-Item -ItemType Directory -Force -Path (Split-Path $tmplFile) | Out-Null
     [System.IO.File]::WriteAllText($tmplFile, '{{.ImportPath}}{{range .Imports}} {{.}}{{end}}' + "`n")
 }
-$tmpl = (Get-Content $tmplFile -Raw).Trim()
+$tmpl = (Get-Content $tmplFile -Raw -Encoding UTF8).Trim()
 
 $list = & $goExe list -f $tmpl ./... 2>&1
 if ($LASTEXITCODE -ne 0) {

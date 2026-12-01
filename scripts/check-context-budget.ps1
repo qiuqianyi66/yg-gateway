@@ -116,7 +116,7 @@ if (-not (Test-Path -LiteralPath $baselinePath)) {
     exit 0
 }
 
-$baselineDoc = (Get-Content -LiteralPath $baselinePath -Raw | ConvertFrom-Json)
+$baselineDoc = (Get-Content -LiteralPath $baselinePath -Raw -Encoding UTF8 | ConvertFrom-Json)
 $budget = [int]$baselineDoc.budgetTokens
 if ($budget -le 0) {
     Write-Host ('错误：基线文件里的 budgetTokens 无效（' + $baselineDoc.budgetTokens + '）——不许按 0 判，那等于没有门禁') -ForegroundColor Red

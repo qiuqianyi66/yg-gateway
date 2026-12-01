@@ -406,7 +406,7 @@ if (-not (Test-Path $baselinePath)) {
 
 # 同时取 _comment：-Update 必须**保留**既有说明文字，否则本轮写的口径注释会被静默抹掉
 # （独立复审 🟢）。注意 $baseline 只取 .metrics，不能从它上面读 _comment。
-$baselineDoc = (Get-Content $baselinePath -Raw | ConvertFrom-Json)
+$baselineDoc = (Get-Content $baselinePath -Raw -Encoding UTF8 | ConvertFrom-Json)
 $baselineComment = if ($baselineDoc._comment) { [string]$baselineDoc._comment } else { '' }
 $baseline = $baselineDoc.metrics
 

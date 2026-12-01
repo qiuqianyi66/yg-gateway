@@ -1,4 +1,4 @@
-﻿# pre-commit.ps1 — 提交前检查：把 .harness/rules/ 里的规范变成**退出码**
+# pre-commit.ps1 — 提交前检查：把 .harness/rules/ 里的规范变成**退出码**
 #
 # 为什么需要：规范写在文档里没人看（编码规范.md 第八节那 26 项自检清单，靠人记得住
 # 才有效）；只有变成退出码才有约束力。本脚本把下列约束机器化：
@@ -311,6 +311,35 @@ if ($psTrap.Count -gt 0) {
     Add-Failure "PowerShell 引号陷阱 $($psTrap.Count) 处（PS 5.1 不支持反斜杠转义；行内引用用「」，字面引号用单引号串或 here-string）"
 } else {
     Write-Pass '新增 .ps1 行无「反斜杠+双引号」形态'
+}
+
+# --- 检查 3 附加：PowerShell 脚本 UTF-8 契约（2026-12-01 一天内踩三次 → 按清单升级为机器检查）---
+# 坑一：PS 5.1 的 Invoke-WebRequest 传**字符串** -Body 时按 ANSI 编码 → 中文与 `×` 变成 `?`
+#       （实测 reqlog 里留下 `cn:glm-5.2 ?0.79`，模型名被破坏、记账对象对不上）。
+# 坑二：Get-Content 默认按 ANSI 解码 → 读 UTF-8 的 .json/.jsonl 会乱码；`-Raw` 尤其危险
+#       （整串解析/比对都会失配）。网关日志还被写句柄占用，需 FileStream 共享读。
+# 判据刻意收窄，避免误报：只认这两个形态。行内加 `# ps-utf8-ok: <理由>` 可放行。
+$utf8Bad = New-Object System.Collections.ArrayList
+$psScripts = @(Get-ChildItem -Path (Join-Path $repoRoot 'scripts') -Filter *.ps1 -File -ErrorAction SilentlyContinue)
+foreach ($f in $psScripts) {
+    $n = 0
+    foreach ($ln in [IO.File]::ReadAllLines($f.FullName, [Text.Encoding]::UTF8)) {
+        $n++
+        if ($ln -match '^\s*#') { continue }
+        if ($ln -match '#\s*ps-utf8-ok') { continue }
+        if (($ln -match 'Invoke-WebRequest') -and ($ln -match '-Body') -and ($ln -notmatch 'GetBytes')) {
+            [void]$utf8Bad.Add(("{0}:{1}  请求体按字符串传（PS 5.1 用 ANSI 编码，中文/× 会变 `?`）→ 改 [Text.Encoding]::UTF8.GetBytes(`$body)" -f $f.Name, $n))
+        }
+        if (($ln -match 'Get-Content') -and ($ln -match '-Raw') -and ($ln -notmatch '-Encoding')) {
+            [void]$utf8Bad.Add(("{0}:{1}  Get-Content -Raw 未指定 -Encoding（默认 ANSI，UTF-8 文件会乱码）→ 补 -Encoding UTF8" -f $f.Name, $n))
+        }
+    }
+}
+if ($utf8Bad.Count -gt 0) {
+    foreach ($b in $utf8Bad) { Write-Bad ('PS UTF-8 契约: ' + $b) }
+    Add-Failure ("PowerShell UTF-8 契约 $($utf8Bad.Count) 处（请求体用 UTF8.GetBytes；Get-Content -Raw 补 -Encoding UTF8）")
+} else {
+    Write-Pass ("处理 PowerShell 脚本无 UTF-8 契约违规（扫 $($psScripts.Count) 个 .ps1）")
 }
 
 # ---------------------------------------------------------------------------

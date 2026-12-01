@@ -64,7 +64,7 @@ $PresetBase = [ordered]@{
 function Show-PresetDrift {
     $go = Join-Path (Join-Path $PSScriptRoot '..') 'internal\provider\provider.go'
     if (-not (Test-Path -LiteralPath $go)) { return }
-    $src = Get-Content -LiteralPath $go -Raw
+    $src = Get-Content -LiteralPath $go -Raw -Encoding UTF8
     foreach ($k in $PresetBase.Keys) {
         $m = [regex]::Match($src, '["'']' + $k + '["'']\s*:\s*\{(?<body>[\s\S]*?)\n\t\},')
         if (-not $m.Success) { Write-Output ("[WARN] provider.go 里没找到 preset " + $k + "（表可能过期）"); continue }
@@ -113,7 +113,7 @@ if (-not (Test-Path -LiteralPath $Config)) {
     exit 2
 }
 
-$raw = Get-Content -LiteralPath $Config -Raw | ConvertFrom-Json
+$raw = Get-Content -LiteralPath $Config -Raw -Encoding UTF8 | ConvertFrom-Json
 $lanes = @($raw.providers | Where-Object { $_.preset -in @('qiniu', 'xfyun', 'zhipu', 'tokenhub', 'bailian') })
 if ($lanes.Count -eq 0) {
     Write-Output "config 里没有 qiniu / xfyun / zhipu / tokenhub / bailian 通道（preset 字段）。"
