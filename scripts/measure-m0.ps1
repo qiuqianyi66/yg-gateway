@@ -32,6 +32,7 @@ param(
     [int]$TimeoutSec = 180,
     [int]$Budget = 1845,
     [string]$OutDir = '',
+    [string]$LogDir = 'D:\yg-gateway\data\request-logs',
     [switch]$DryRun
 )
 
@@ -43,7 +44,7 @@ if (-not (Test-Path -LiteralPath $Tasks)) {
     exit 2
 }
 
-$list = Get-Content -LiteralPath $Tasks -Raw | ConvertFrom-Json
+$list = Get-Content -LiteralPath $Tasks -Raw -Encoding UTF8 | ConvertFrom-Json
 if ($null -eq $list) { Write-Output 'tasks.json 不是数组'; exit 2 }
 $items = @($list)
 if ($items.Count -eq 0) { Write-Output 'tasks.json 是空数组：没有任务就没有 M0（不补假任务）'; exit 2 }
@@ -63,7 +64,7 @@ if ($bad.Count -gt 0) {
 # 取下游 key（只在内存里用，不打印——R1）
 $apiKey = ''
 if (Test-Path -LiteralPath $Config) {
-    $cfg = Get-Content -LiteralPath $Config -Raw | ConvertFrom-Json
+    $cfg = Get-Content -LiteralPath $Config -Raw -Encoding UTF8 | ConvertFrom-Json
     $apiKey = [string]$cfg.api_key
     if (-not $apiKey -and $cfg.api_keys) { $apiKey = [string]@($cfg.api_keys)[0].key }
 }
@@ -83,6 +84,42 @@ function Get-CreditsTotal {
         foreach ($v in $vals) { $sum += [double]$v }
         return $sum
     } catch { return $null }
+}
+
+# 请求级记账：/status 的 credits 是**拉取快照**，连发时会滞后（2026-12-01 实测：一轮消耗 1.4
+# credits，前后差却是 0，30s 后才更新）。所以单任务的消耗必须读 reqlog 的 credit 字段：
+#   null → 免费模型不计费（free）；数值 → 实际扣除；取不到 → unknown（不写 0）。
+# 两个读取坑一起避：reqlog 是 UTF-8（PS 5.1 Get-Content 默认 ANSI 会乱码），且网关持有写句柄
+# （ReadAllLines 直接抛 being used by another process）→ 用 FileStream 共享读 + 显式 UTF8。
+function Get-ReqCredit([string]$logDir, [string]$model, [datetime]$since, [int]$timeoutMs = 15000) {
+    $f = Join-Path $logDir ('requests-' + (Get-Date -Format 'yyyy-MM-dd') + '.jsonl')
+    if (-not (Test-Path -LiteralPath $f)) { return 'unknown' }
+    $deadline = (Get-Date).AddMilliseconds($timeoutMs)
+    while ((Get-Date) -lt $deadline) {
+        $lines = @()
+        try {
+            $fs = [IO.File]::Open($f, 'Open', 'Read', 'ReadWrite')
+            try {
+                $sr = New-Object System.IO.StreamReader($fs, [Text.Encoding]::UTF8)
+                $txt = $sr.ReadToEnd()
+            } finally { $sr.Close(); $fs.Close() }
+            $lines = @($txt -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 40)
+        } catch { $lines = @() }
+        $hit = $null
+        foreach ($ln in $lines) {
+            try { $o = $ln | ConvertFrom-Json } catch { continue }
+            if (-not $o.model -or ([string]$o.model) -ne $model) { continue }
+            try { $tt = [datetime]$o.time } catch { continue }
+            if ($tt -lt $since) { continue }
+            $hit = $o
+        }
+        if ($hit) {
+            if ($null -eq $hit.credit) { return 'free' }
+            return [double]$hit.credit
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    return 'unknown'
 }
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
@@ -110,13 +147,14 @@ foreach ($t in $items) {
     $one = [ordered]@{
         id = $t.id; title = $t.title; verify = [string]$t.verify; model = $Model
         verify_exit = $null; verify_tail = ''; http = $null; error = ''
-        credits_before = $null; credits_after = $null; credits_delta = $null
+        credits_before = $null; credits_after = $null; credits_delta = $null; req_credit = $null
         elapsed_ms = $null; content_chars = 0; out_file = ''
     }
     if ($t.model) { $one.model = [string]$t.model }
 
     $one.credits_before = Get-CreditsTotal
     Write-Output ('--- [' + $t.id + '/' + $items.Count + '] ' + $t.title)
+    $since = (Get-Date)
 
     $body = @{ model = $one.model; messages = @(@{ role = 'user'; content = [string]$t.prompt }); max_tokens = $MaxTokens; stream = $false } | ConvertTo-Json -Depth 6 -Compress
     $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -158,20 +196,32 @@ foreach ($t in $items) {
         Write-Output ('  验收退出码：' + $one.verify_exit + $(if ($one.verify_exit -eq 0) { '（完成）' } else { '（未完成）' }))
     }
 
+    # 主账：请求级（reqlog）。reqlog 的 time 是**请求开始**时刻，故起点取请求前、窗口给 15s。
+    $one.req_credit = Get-ReqCredit $LogDir $one.model $since.AddSeconds(-2) 15000
     $one.credits_after = Get-CreditsTotal
     if (($null -ne $one.credits_before) -and ($null -ne $one.credits_after)) {
         $one.credits_delta = [double]$one.credits_before - [double]$one.credits_after
-        Write-Output ('  积分：' + $one.credits_before + ' → ' + $one.credits_after + '（Δ ' + $one.credits_delta + '）')
-    } else {
-        Write-Output '  积分：unknown（不改写成 0）'
     }
+    $crText = if ($one.req_credit -eq 'free') { '免费不计费' } elseif ($one.req_credit -eq 'unknown') { 'unknown（reqlog 未记到，不写 0）' } else { [string]$one.req_credit }
+    $deltaText = if ($null -ne $one.credits_delta) { [string]$one.credits_delta } else { 'unknown' }
+    Write-Output ('  积分（请求级）：' + $crText + '　/status 快照Δ：' + $deltaText + '（快照会滞后，仅参考）')
     $results += [pscustomobject]$one
 }
 
 $c1 = Get-CreditsTotal
 $done = @($results | Where-Object { $_.verify_exit -eq 0 }).Count
-$spent = $null
-if (($null -ne $c0) -and ($null -ne $c1)) { $spent = [double]$c0 - [double]$c1 }
+# 总消耗以**请求级账本**为准：数值求和；免费任务记 0；unknown 单独计数（不混进求和，也不当 0）
+$spent = 0.0
+$unknownCredit = 0
+foreach ($r in $results) {
+    if ($r.req_credit -eq 'free') { continue }
+    elseif ($r.req_credit -eq 'unknown' -or $null -eq $r.req_credit) { $unknownCredit++ }
+    else { $spent += [double]$r.req_credit }
+}
+$spentText = if ($unknownCredit -gt 0) { ([string]$spent + '（另有 ' + $unknownCredit + ' 条 unknown，未计入）') } else { [string]$spent }
+# /status 前后差：只能当参考（快照会滞后，实测可差出一整轮）
+$spentSnapshot = $null
+if (($null -ne $c0) -and ($null -ne $c1)) { $spentSnapshot = [double]$c0 - [double]$c1 }
 $rate = [math]::Round(100.0 * $done / $items.Count, 1)
 
 # 判据（docs/HANDOFF-2026-12-01.md U2）：≥6/10 且总消耗 ≤ 预算 → 达标；=5/10 补测；≤4/10 退回供给侧
@@ -194,14 +244,15 @@ $md.Add('|---|---|')
 $md.Add('| 任务数 | ' + $items.Count + ' |')
 $md.Add('| 完成（验收退出码 0） | ' + $done + ' |')
 $md.Add('| 完成率 | ' + $rate + '% |')
-$md.Add('| 积分消耗 | ' + $(if ($null -ne $spent) { $spent } else { 'unknown（/status 缺 credits，不是 0）' }) + ' / 预算 ' + $Budget + ' |')
+$md.Add('| 积分消耗（请求级账本） | ' + $spentText + ' / 预算 ' + $Budget + ' |')
+$md.Add('| 积分消耗（/status 快照差，仅参考） | ' + $(if ($null -ne $spentSnapshot) { $spentSnapshot } else { 'unknown' }) + ' |')
 $md.Add('| 上游失败条数 | ' + $upstreamFail + ' |')
-$md.Add('| 判据结论 | ' + $verdict + '（≥6 达标 / 5 补测 / ≤4 退回供给侧） |')
+$md.Add('| 判据结论 | ' + $verdict + $(if ($items.Count -eq 10) { '（≥6 达标 / 5 补测 / ≤4 退回供给侧）' } else { '' }) + ' |')
 $md.Add('')
-$md.Add('| id | 标题 | HTTP | 验收退出码 | Δ积分 | 耗时ms | 字符数 |')
+$md.Add('| id | 标题 | HTTP | 验收退出码 | 积分（请求级） | 耗时ms | 字符数 |')
 $md.Add('|---|---|---|---|---|---|---|')
 foreach ($r in $results) {
-    $d = if ($null -ne $r.credits_delta) { $r.credits_delta } else { 'unknown' }
+    $d = if ($r.req_credit -eq 'free') { '免费' } elseif ($r.req_credit -eq 'unknown' -or $null -eq $r.req_credit) { 'unknown' } else { $r.req_credit }
     $md.Add('| ' + $r.id + ' | ' + $r.title + ' | ' + $r.http + ' | ' + $r.verify_exit + ' | ' + $d + ' | ' + $r.elapsed_ms + ' | ' + $r.content_chars + ' |')
 }
 $md.Add('')
@@ -221,7 +272,7 @@ $rep = Join-Path $OutDir 'report.md'
 $results | ConvertTo-Json -Depth 6 | ForEach-Object { [IO.File]::WriteAllText((Join-Path $OutDir 'results.json'), $_, (New-Object System.Text.UTF8Encoding($false))) }
 
 Write-Output ''
-Write-Output ('完成率 ' + $done + '/' + $items.Count + '（' + $rate + '%）　积分消耗 ' + $(if ($null -ne $spent) { $spent } else { 'unknown' }) + '　判据：' + $verdict)
+Write-Output ('完成率 ' + $done + '/' + $items.Count + '（' + $rate + '%）　积分消耗（请求级）' + $spentText + '　判据：' + $verdict)
 Write-Output ('报告：' + $rep)
 
 if ($upstreamFail -gt 0) { exit 3 }
