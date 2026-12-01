@@ -16,7 +16,10 @@ yg-gateway 生产稳定性回归（worst-case 覆盖版）
   S8  并发无 panic      8 线程 × 2 请求 → 期望全有响应（200/429），无 5xx/超时
 
 用法：python yg-regression-test.py [-n 健康次数] [--model <模型>] [--skip S4,S8] [--base <url>] [--s4]
-默认模型 cn:hy3 ×0（限时免费，零积分消耗）；失败可改 --model cn:deepseek-v4.1-flash ×0.11
+默认模型 cn:wb-lite（2026-12-01 实测：200 + 正常 content + 积分 Δ0）。
+  历史踩点（别再往回改）：cn:hy3 ×0 已被上游下线（400 model_forbidden）；
+  cn:hy4flash-free ×0 虽然 200 且 Δ0，但 finish_reason=length + content=""（推理吃满预算，空回答），
+  拿它跑健康基线会把「空回答」当成通过。失败可改 --model cn:deepseek-v4.1-flash ×0.11（付费）
 --base 切换测试端口（如 http://127.0.0.1:7864），避免打生产
 """
 import argparse
@@ -31,7 +34,7 @@ import urllib.request
 
 BASE = "http://127.0.0.1:7863"
 CONFIG_PATH = r"D:\yg-gateway\config.json"
-DEFAULT_MODEL = "cn:hy3 ×0"
+DEFAULT_MODEL = "cn:wb-lite"
 FALLBACK_MODEL = "cn:deepseek-v4.1-flash ×0.11"
 FAKE_MODEL = "nonexistent-model-xyz"
 
