@@ -40,6 +40,12 @@ param(
     [string]$OtherExe = ''
 )
 
+# 沙箱启动等待上限（秒）。为什么不是固定 sleep：首跑曾因 CPU 忙而假失败 2 项
+# （「沙箱服务已启动」），一次会偶发误报的安全网会训练人忽略红灯。
+# 环境变量可用来自证超时/诊断路径（REHEARSAL_START_TIMEOUT_SEC=0）。
+$SandboxStartTimeoutSec = 20
+if ($env:REHEARSAL_START_TIMEOUT_SEC) { $SandboxStartTimeoutSec = [int]$env:REHEARSAL_START_TIMEOUT_SEC }
+
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 
@@ -104,6 +110,26 @@ function Clear-SandboxDir() {
 # 起沙箱服务：**与生产同形态**（借 cmd 做重定向）。若这里图省事用
 # Start-Process -RedirectStandardError，这个常驻孙子进程会拖住调用方（本文件所在 PowerShell）
 # 的 stdout 管道——排练自己就会挂死，而那不是生产的错。
+function Test-PortOpen([int]$port) {
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $iar = $client.BeginConnect('127.0.0.1', $port, $null, $null)
+        if ($iar.AsyncWaitHandle.WaitOne(300)) { $client.EndConnect($iar); return $true }
+        return $false
+    } catch { return $false } finally { $client.Close() }
+}
+
+# 有界轮询到端口监听为止（不是固定 sleep）：起进程 2 秒在空闲机上够、在并发跑门禁时不够。
+# 超时不静默——把子进程的 err/out 日志尾巴打出来，让失败自带现场（否则只能重跑去猜）。
+function Wait-PortListen([int]$port, [int]$timeoutSec) {
+    $deadline = (Get-Date).AddSeconds($timeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        if (Test-PortOpen $port) { return $true }
+        Start-Sleep -Milliseconds 200
+    }
+    return $false
+}
+
 function Start-SandboxInstance([string]$tag) {
     $exePath = Join-Path $sandbox 'yg-gateway.exe'
     $outLog = Join-Path $sandbox ($tag + '.out.log')
@@ -113,7 +139,17 @@ function Start-SandboxInstance([string]$tag) {
     # 进程静默不启动（实测 listeners=0 且日志 0 字节）。见 deploy-prod.ps1 Start-Instance 注释。
     $null = Start-Process -FilePath $env:ComSpec -ArgumentList @('/c', ('"' + $inner + '"')) `
         -WorkingDirectory $sandbox -WindowStyle Hidden
-    Start-Sleep -Seconds 2
+    if (-not (Wait-PortListen 7864 $SandboxStartTimeoutSec)) {
+        Write-Host ('  [WARN] 沙箱服务在 ' + $SandboxStartTimeoutSec + 's 内未监听 7864，打子进程日志尾巴：') -ForegroundColor Yellow
+        if (@(@($errLog, $outLog) | Where-Object { Test-Path -LiteralPath $_ }).Count -eq 0) {
+            Write-Host '         | （两个日志文件都还没生成：进程可能根本没起来，或被策略拦住）' -ForegroundColor DarkGray
+        }
+        foreach ($lf in @($errLog, $outLog)) {
+            if (-not (Test-Path -LiteralPath $lf)) { continue }
+            Write-Host ('         | ' + (Split-Path -Leaf $lf) + '（' + (Get-Item -LiteralPath $lf).Length + ' 字节）:') -ForegroundColor DarkGray
+            foreach ($ln in @(Get-Content -LiteralPath $lf -Encoding UTF8 -Tail 8)) { Write-Host ('         | ' + $ln) -ForegroundColor DarkGray }
+        }
+    }
 }
 
 # 用 PowerShell 5.1 起子脚本，捕获退出码与全部输出
