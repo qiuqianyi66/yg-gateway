@@ -53,3 +53,14 @@
 - 凭证仍缺：5 家的 `/models`+chat 实测必须等 key（U3 的验收项，`-Probe` 只能证端点）。
 - `-Probe` 的 preset 表是 `provider.go` 的静态副本；漂移靠运行时 WARN 发现，不是编译期约束。
 - M0 的十任务清单必须由用户给：本仓不编任务，工具在缺清单时直接拒绝。
+## 追加：U4 探测脚本（`e2e/earner-probe.mjs`，2026-12-01）
+
+- 只取证不硬闯：打开 `https://www.workbuddy.cn/profile/growth-center`（成长中心），存
+  `before.png` + `dom-before.txt` + `probe.json`；登录态判读只输出
+  `logged_in / logged_out / ambiguous / unknown`，**从不写「签到成功」**（成功要人看截图复核）。
+- 默认**不点任何按钮**；要试签到必须显式 `--click-signin`，且只点文本完全匹配
+  `签到 / 立即签到 / 领取 / 立即领取` 的可见按钮；点不到就记 `needs_human` 而不是猜选择器。
+- 前置硬条件：Chrome 必须先退出——运行中的 Chrome 独占 `Default\Network\Cookies`
+  （实测 `FileShare.ReadWrite` 也打不开），Playwright 无法复用登录态。
+- 状态：脚本已就位但**未实跑**（2026-12-01 12:0x Chrome 仍在运行，profile 被占）。
+  Chrome 退出后一条命令即可：`node e2e/earner-probe.mjs --profile "%LOCALAPPDATA%\Google\Chrome\User Data\Default"`。
