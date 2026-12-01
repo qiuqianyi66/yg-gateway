@@ -54,3 +54,19 @@
 
 `DEFAULT_MODEL` 改回任意值即可，无行为耦合；若改回 `cn:hy3 ×0` 会立刻退化成
 「探针失败 → 自动烧付费积分」。
+---
+
+## 更正（2026-12-01 16:2x，同一天自我复核发现）
+
+上面「候选表」里 `cn:hy4flash-free ×0` 那一行**判错了**。原文写它「200 但 content 空 → 空回答，
+不能用作基线」。复测（`max_tokens=512`）它 `finish=stop`、content 正常、`credit=null`（免费不计费）
+—— 它其实是**可用的零积分车道**。
+
+那次看到 `length + content=""`，是我把 `max_tokens` 设成 16 的结果：推理模型把 16 token 全耗在
+thinking 上，正文自然为空。**预算不足 ≠ 空回答缺陷**，这条结论必须带 `max_tokens` 才成立。
+
+- 默认模型仍保留 `cn:wb-lite`（同样可用且免费，二选一即可，无功能差异）。
+- 真正值得留作 P0-2 复现样本的是「预算充足仍空」的案例（站侧 T6/T8 的 4000/1500 token 被吃满），
+  不是这条 16-token 的。
+- 顺带查出并修掉三个会让「积分恒为 0」的 PS 5.1 UTF-8 坑，见
+  `.harness/changes/fix-ps51-utf8-and-credit-ledger/summary.md`。

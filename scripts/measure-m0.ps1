@@ -122,9 +122,15 @@ foreach ($t in $items) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $content = ''
     try {
-        $r = Invoke-WebRequest -Uri ($Base + '/v1/chat/completions') -Method Post -Headers $headers -Body $body -UseBasicParsing -TimeoutSec $TimeoutSec
+        # UTF-8 三连坑（2026-12-01 实测）：① 请求体传字符串时 PS 5.1 按 ANSI 编码，中文 prompt 会变 `?`；
+        # ② 响应缺 charset 时 Invoke-WebRequest 按 ISO-8859-1 解码，中文回答变乱码（报告不可信）。
+        $r = Invoke-WebRequest -Uri ($Base + '/v1/chat/completions') -Method Post -Headers $headers `
+            -Body ([Text.Encoding]::UTF8.GetBytes($body)) -ContentType 'application/json; charset=utf-8' `
+            -UseBasicParsing -TimeoutSec $TimeoutSec
         $one.http = $r.StatusCode
-        $j = $r.Content | ConvertFrom-Json
+        $respText = ''
+        try { $respText = [Text.Encoding]::UTF8.GetString($r.RawContentStream.ToArray()) } catch { $respText = [string]$r.Content }
+        $j = $respText | ConvertFrom-Json
         $content = [string]$j.choices[0].message.content
         $one.content_chars = $content.Length
     } catch {
