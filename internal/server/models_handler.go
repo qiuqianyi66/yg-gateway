@@ -31,6 +31,24 @@ var hiddenGlobalListingIDs = map[string]bool{
 	"kimi-k3.1-pro-highspeed": true, // 11102
 	"minimax-m3.1-flash":      true, // global 域 11102（CN 域同 id 可用）
 	"o4-mini":                 true, // global 域 11102
+	// 2026-12-03 双号（qiuqianyi66 / yanhang）全量实测 27 个 global 模型，以下 15 个不可用：
+	// 8 个 model_not_found（目录列了、账号没有该模型），5 个 model_unavailable，2 个 503 无健康账号。
+	// 结果是实测证据（同一 key 打 /v1/chat/completions，max_tokens=4），不是推断。
+	"hy3":               true, // 400 model_not_found
+	"quick-answer":      true, // 400 model_not_found
+	"hy4flash":          true, // 400 model_not_found
+	"hy4-preview-f":     true, // 400 model_unavailable
+	"hy4std":            true, // 400 model_not_found
+	"glm-5.4":           true, // 400 model_not_found
+	"step-5":            true, // 400 model_not_found
+	"max-model":         true, // 400 model_not_found
+	"gemini-4-hydrogen": true, // 400 model_not_found
+	"gemini-4-argon":    true, // 400 model_not_found
+	"gpt-6.1-terra":     true, // 400 model_not_found
+	"gpt-6.2-astra":     true, // 400 model_not_found
+	"gpt-6.2-sol":       true, // 400 model_not_found
+	"hy4flash-free":     true, // 400 model_unavailable
+	"wb-lite":           true, // 400 model_unavailable（global 域；CN 域同 id 可用）
 }
 
 // modelsCache 动态模型目录的进程内缓存：id 目录 + 10min TTL + 5min 失败负缓存。
