@@ -19,6 +19,41 @@ func TestNormalizeProvidersValidArk(t *testing.T) {
 	}
 }
 
+// TestNormalizeProvidersArkPreset ark preset 展开：id/kind/quota/base_url/models
+// 全部从 preset 填充，用户只写 preset + api_key 即可。
+func TestNormalizeProvidersArkPreset(t *testing.T) {
+	raw := `{"providers":[{"preset":"ark","api_key":"sk-fake","enabled":true}]}`
+	c, err := ParseConfig([]byte(raw))
+	if err != nil {
+		t.Fatalf("ark preset 应通过：%v", err)
+	}
+	p := c.Providers[0]
+	if p.ID != "ark" || p.Kind != "ark" || p.Quota != "metered" {
+		t.Fatalf("preset 展开错误: %+v", p)
+	}
+	if p.BaseURL != "https://ark.cn-beijing.volces.com/api/v3" {
+		t.Fatalf("base_url=%s", p.BaseURL)
+	}
+	if len(p.Models) == 0 {
+		t.Fatal("models 应从 preset 填充")
+	}
+	if p.APIKey != "sk-fake" {
+		t.Fatalf("api_key 应保留显式值")
+	}
+}
+
+// TestNormalizeProvidersArkPresetOverride Coding Plan 用户显式覆盖 base_url。
+func TestNormalizeProvidersArkPresetOverride(t *testing.T) {
+	raw := `{"providers":[{"preset":"ark","base_url":"https://ark.cn-beijing.volces.com/api/coding/v3","api_key":"sk-fake","enabled":true}]}`
+	c, err := ParseConfig([]byte(raw))
+	if err != nil {
+		t.Fatalf("覆盖 base_url 应通过：%v", err)
+	}
+	if c.Providers[0].BaseURL != "https://ark.cn-beijing.volces.com/api/coding/v3" {
+		t.Fatalf("显式 base_url 应优先：%s", c.Providers[0].BaseURL)
+	}
+}
+
 func TestNormalizeProvidersInvalidKind(t *testing.T) {
 	raw := `{"providers":[{"id":"p1","kind":"bogus","quota":"metered","base_url":"https://x","enabled":true}]}`
 	if _, err := ParseConfig([]byte(raw)); err == nil {

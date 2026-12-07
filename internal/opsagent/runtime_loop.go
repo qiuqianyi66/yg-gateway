@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 )
@@ -28,15 +29,17 @@ type Runtime struct {
 	systemPrompt string
 	startedAt    time.Time
 
-	runMu  sync.Mutex // 串行化 turn；scheduler/inbox 不会并发跑两轮
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	busy   bool
-	closed bool
-	last   *TurnResult
-	hist   []TurnResult
-	inbox  chan string
-	idle   []chan struct{}
+	runMu    sync.Mutex // 串行化 turn；scheduler/inbox 不会并发跑两轮
+	mu       sync.Mutex
+	cancel   context.CancelFunc
+	busy     bool
+	closed   bool
+	last     *TurnResult
+	hist     []TurnResult
+	inbox    chan string
+	idle     []chan struct{}
+	triggers *triggerState
+	channel  Channel
 }
 
 // NewRuntime 构造 runtime；model 为 nil 直接报错（不静默降级成假 agent）。
@@ -79,12 +82,23 @@ func NewRuntime(cfg RuntimeConfig, model RuntimeModel, tools *RuntimeToolRegistr
 		cfg: cfg, session: sess, model: model, tools: tools, policy: policy,
 		executor:     NewRuntimeToolExecutor(cfg.ToolTimeout, cfg.MaxToolResult),
 		systemPrompt: systemPrompt, startedAt: time.Now(),
-		inbox: make(chan string, 8),
+		inbox:    make(chan string, 8),
+		triggers: newTriggerState(),
 	}, nil
 }
 
 // Turn 跑一轮。调用方可用 ctx 取消；runMu 保证同一 runtime 同一时刻只有一轮。
 func (r *Runtime) Turn(ctx context.Context, prompt string) (res *TurnResult, err error) {
+	return r.turn(ctx, prompt, nil)
+}
+
+// turnWithTrigger 跑一轮并记住触发事件，供 Channel 回写时带上上下文。
+func (r *Runtime) turnWithTrigger(ctx context.Context, prompt string, tr Trigger) (*TurnResult, error) {
+	return r.turn(ctx, prompt, &tr)
+}
+
+// turn 是一轮的实际实现；tr 可为 nil（定时/手工调用）。
+func (r *Runtime) turn(ctx context.Context, prompt string, tr *Trigger) (res *TurnResult, err error) {
 	if prompt == "" {
 		prompt = defaultRuntimePrompt
 	}
@@ -116,6 +130,7 @@ func (r *Runtime) Turn(ctx context.Context, prompt string) (res *TurnResult, err
 			return res, fmt.Errorf("opsagent runtime: append turn/end: %w", aerr)
 		}
 		r.remember(res)
+		r.emit(res, tr)
 		return res, e
 	}
 	defer func() {
@@ -199,6 +214,13 @@ func (r *Runtime) runStep(ctx context.Context, turn, step int, res *TurnResult) 
 		res.Content = resp.Content
 	}
 	if len(resp.ToolCalls) == 0 {
+		// 空结论不能算成功（2026-12-03 生产实测）：模型既没调工具也没给正文，
+		// 这轮诊断实际没有产出。判 error 让 Channel 发出可见告警，而不是被
+		// ShouldEmit「成功且正文为空不发」静默吞掉。
+		// 例外：前面步骤已经产出结论时，最后一步空转仍算成功（沿用已得结论）。
+		if strings.TrimSpace(resp.Content) == "" && strings.TrimSpace(res.Content) == "" {
+			return RuntimeOutcomeError, fmt.Errorf("模型返回空结论（无正文、无工具调用）"), true
+		}
 		return RuntimeOutcomeSuccess, nil, true
 	}
 	for _, call := range resp.ToolCalls {
@@ -360,7 +382,12 @@ func (r *Runtime) Close() error {
 const defaultRuntimePrompt = `你是 yg-gateway 的运维 agent。只读诊断，不自动改配置。
 先调用 gateway_status 获取池/健康面；再按异常选择 request_stats、recent_errors、deploy_reports。
 输出四段：结论、证据（工具返回的关键数字）、风险、建议的下一步（只读验证优先）。
-禁止建议或执行改配置、换号、重启、部署；这些只能作为人工建议。`
+禁止建议或执行改配置、换号、重启、部署；这些只能作为人工建议。
+
+注意力纪律（super-agent Stage 3）：
+1. 只在有结论时说话：无异常时只输出一句「本轮无异常」并结束，不写长报告；
+2. 一次只问一个具体问题：需要人决策时给 1 个可选项，不写开放式清单；
+3. 按影响停：能只读验证的清掉，需要改配置的停下来交人。`
 
 // logRuntime 统一前缀；避免各文件散落格式。
 func logRuntime(format string, args ...any) {

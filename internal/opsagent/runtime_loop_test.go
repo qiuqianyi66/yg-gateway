@@ -23,13 +23,21 @@ type fakeRuntimeModel struct {
 	calls     int
 	onCall    func()
 	panicVal  any
+	// lastUserMsg 最后一条 user 消息，供断言 prompt 内容。
+	lastUserMsg string
 }
 
-func (f *fakeRuntimeModel) Complete(ctx context.Context, _ RuntimeModelRequest) (RuntimeModelResponse, error) {
+func (f *fakeRuntimeModel) Complete(ctx context.Context, req RuntimeModelRequest) (RuntimeModelResponse, error) {
 	f.mu.Lock()
 	f.calls++
 	onCall := f.onCall
 	panicVal := f.panicVal
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		if req.Messages[i].Role == "user" {
+			f.lastUserMsg = req.Messages[i].Content
+			break
+		}
+	}
 	f.mu.Unlock()
 	if panicVal != nil {
 		panic(panicVal)

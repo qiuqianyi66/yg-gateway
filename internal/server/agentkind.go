@@ -20,13 +20,14 @@ import "strings"
 // 新增值必须同步：本表 + ClassifyAgentKind switch 注释 + profile_test.go 表 +
 // docs/prd/REQ-agent-traffic-profile-2026-10-26.md 词表。
 const (
-	AgentKindClaudeCode   = "claude_code"
-	AgentKindCodex        = "codex"
-	AgentKindOpenAISDK    = "openai_sdk"
-	AgentKindAnthropicSDK = "anthropic_sdk"
-	AgentKindBrowser      = "browser"
-	AgentKindHTTPClient   = "http_client"
-	AgentKindOther        = "other"
+	AgentKindClaudeCode      = "claude_code"
+	AgentKindCodex           = "codex"
+	AgentKindDeepSeekHarness = "deepseek_harness"
+	AgentKindOpenAISDK       = "openai_sdk"
+	AgentKindAnthropicSDK    = "anthropic_sdk"
+	AgentKindBrowser         = "browser"
+	AgentKindHTTPClient      = "http_client"
+	AgentKindOther           = "other"
 )
 
 // ClassifyAgentKind 把原始 UA 字符串分类成闭词表值。
@@ -47,6 +48,11 @@ func ClassifyAgentKind(ua string) string {
 		return AgentKindClaudeCode
 	case strings.Contains(ua, "codex"):
 		return AgentKindCodex
+	// DeepSeek Harness（DSH）：2026-12-02 起网关的主要下游流量（937 条 / 两天），
+	// 之前落 "other" 导致 DSH 与「不认识的客户端」混在一个桶里，画像无法独立统计。
+	// 真实 UA 形态：deepseek-harness/0.2.2-rc.5 (+https://github.com/deepseek-ai/deepseek-harness) dsh-profile/desktop
+	case strings.Contains(ua, "deepseek-harness") || strings.Contains(ua, "dsh-profile/"):
+		return AgentKindDeepSeekHarness
 	case strings.Contains(ua, "openai-python") || strings.Contains(ua, "openai-node") ||
 		strings.Contains(ua, "openai-go") || strings.Contains(ua, "openai/python") ||
 		strings.Contains(ua, "openai/node") || strings.Contains(ua, "openai/go"):

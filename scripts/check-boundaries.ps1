@@ -97,6 +97,9 @@ $allow = @{
     'reqlog'     = @('pkg')
     'metrics'    = @()
     'logfmt'     = @()
+    # 上下文构成分析：叶子包（无 internal 依赖），供 cmd/ctxmap 独立 CLI 使用；
+    # 刻意复制 token 估算常量而不依赖 server（2026-12-02）
+    'ctxmap'     = @()
     # 网关级 benchmark（REQ-benchmark-2026-10-29）：纯离线评测层，只读 reqlog
     # 归档（脱敏叶子包）+ 自投影快照结构（不 import pool，避免向上依赖）；
     # 被 cmd/bench 装配调用。依赖方向：bench → reqlog（叶子）合法。

@@ -27,10 +27,66 @@ type gatewayRuntimeModel struct {
 func newGatewayRuntimeModel(cfg *Config, model string) *gatewayRuntimeModel {
 	return &gatewayRuntimeModel{
 		endpoint: localGatewayEndpoint(cfg.Listen),
-		apiKey:   cfg.APIKey,
+		apiKey:   internalAPIKey(cfg, model),
 		model:    model,
 		client:   &http.Client{},
 	}
+}
+
+// internalAPIKey 选一把网关内部自调用用的 key。
+//
+// 优先顶层 api_key（旧配置）；否则从 api_keys 里挑一把能调该模型的：
+// realm=cn 优先（agent 默认用 cn 模型），跳过 disabled、跳过 global
+// （global key 调 cn 模型会被 400 拦），以及显式 models 白名单里不含该模型的。
+// 全都没有时返回空串——上游会 401，日志明确指出来，而不是静默用错 key。
+func internalAPIKey(cfg *Config, model string) string {
+	if k := strings.TrimSpace(cfg.APIKey); k != "" {
+		return k
+	}
+	var cn, open string
+	for _, k := range cfg.APIKeys {
+		if k.Key == "" || (k.Enabled != nil && !*k.Enabled) {
+			continue
+		}
+		if len(k.Models) > 0 && !modelAllowed(k.Models, model) {
+			continue
+		}
+		switch k.Realm {
+		case "cn":
+			if cn == "" {
+				cn = k.Key
+			}
+		case "":
+			if open == "" {
+				open = k.Key
+			}
+		}
+	}
+	if cn != "" {
+		return cn
+	}
+	return open
+}
+
+// modelAllowed 判断模型是否命中白名单（支持 "glm-*" 后缀通配）。
+// 同时比对带域前缀（cn:glm-5.3）与裸名（glm-5.3）：白名单通常写裸名。
+func modelAllowed(patterns []string, model string) bool {
+	bare := model
+	if i := strings.Index(bare, ":"); i > 0 {
+		bare = bare[i+1:]
+	}
+	for _, p := range patterns {
+		if p == "*" || p == model || p == bare {
+			return true
+		}
+		if strings.HasSuffix(p, "*") {
+			prefix := strings.TrimSuffix(p, "*")
+			if strings.HasPrefix(model, prefix) || strings.HasPrefix(bare, prefix) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func localGatewayEndpoint(listen string) string {

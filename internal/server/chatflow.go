@@ -51,6 +51,9 @@ type chatPrep struct {
 	peekStream    bool
 	declaredTools map[string]bool
 	st            *chatStat
+	// interp 本请求的对话解读（interpret.go）。nil = 视图不可用或未解析。
+	// 只读观察：供响应头 X-YG-* 与后续消费方使用，不改变发往上游的任何字节。
+	interp *Interpretation
 }
 
 // prepareChatRequest 阶段①：客户端 IP 提取 → 读 body（含上限截断）→ 单次解析
@@ -63,20 +66,18 @@ type chatPrep struct {
 //     在途名额，让准入控制形同虚设（超限不再被拦）；
 //   - `defer st.done()`：搬进来会让统计在阶段① 结束时就落日志，后面所有阶段
 //     的耗时统计全部丢失。
-func (h *Handler) prepareChatRequest(w http.ResponseWriter, r *http.Request) (*chatPrep, bool) {
-	p := &chatPrep{}
-
-	// 客户端 IP 提取（F-002：按受信任代理判定；未配置受信任代理时不采信伪造的
-	// X-Forwarded-For，回落 TCP 对端）。透传与否由 upstream.PassthroughIP 决定，
-	// 但这里先保证「采信」这件事是安全的。
-	p.clientIP = extractClientIP(h.cfg.TrustedProxy, r)
-
-	// 入站请求体上限（F-001）：MaxBodyBytes > 0 时用 MaxBytesReader 截断，超大
-	// body 不会整体读进内存（否则 io.ReadAll 会把几 GB 的 body 一次性吞下——DoS）。
-	// 超限时 ReadAll 返回 *http.MaxBytesError，就地 413（语义精确，客户端可据此调整）。
-	// 缺省 0 = 不设上限（保留旧行为）。#41 的截断防御语义保留在读错误路径：
-	// 移除预拦截后，截断只可能来自客户端自己断流或 MaxBytesReader，读 body 出错
-	// 就地 4xx，不把半截 JSON 喂上游 unmarshal 报 unexpected EOF 冤枉罚号。
+//
+// readAndParseBody 阶段①a：读 body（含上限）→ 形状守卫 → 单次视图解析 → 自动解读。
+// 失败时已写好响应（413/400），返回 false。
+//
+// 入站请求体上限（F-001）：MaxBodyBytes > 0 时用 MaxBytesReader 截断，超大
+// body 不会整体读进内存（否则 io.ReadAll 会把几 GB 的 body 一次性吞下——DoS）。
+// 超限时 ReadAll 返回 *http.MaxBytesError，就地 413（语义精确，客户端可据此调整）。
+// 缺省 0 = 不设上限（保留旧行为）。
+//
+// 视图只解析一次（F-701）：顶层惰性视图 + 子树按需解析；解析失败 → viewOK=false，
+// 各消费方回落既有空值语义，与旧实现「各自解析失败」逐位一致。
+func (h *Handler) readAndParseBody(w http.ResponseWriter, r *http.Request, p *chatPrep) bool {
 	var body []byte
 	var err error
 	if h.cfg.MaxBodyBytes > 0 {
@@ -89,35 +90,49 @@ func (h *Handler) prepareChatRequest(w http.ResponseWriter, r *http.Request) (*c
 		if errors.As(err, &mbe) {
 			writeOpenAIError(w, http.StatusRequestEntityTooLarge, "request_too_large",
 				fmt.Sprintf("request body exceeds %d bytes", mbe.Limit))
-			return nil, false
+			return false
 		}
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
-		return nil, false
+		return false
 	}
 	p.body = body
 
 	// 入口形状守卫：非 JSON 对象（`null` / `[]` / 标量 / 空体）就地 400，
 	// 不占账号名额、不打上游（见 body_shape.go 与 REQ-entry-body-shape-2026-11-19）。
 	if rejectIfNotJSONObject(w, body) {
-		return nil, false
+		return false
 	}
 
-	// 入站请求体**只解析一次**（F-701）：顶层惰性视图 + 子树按需解析。
-	//
-	// 此前每个消费方各自全文档 json.Unmarshal（peek / 日志取 model / 工具名单 /
-	// 会话键 / 轮级键 / conversationId / 是否带图），大上下文请求下是纯 CPU+GC
-	// 支出。改成一次顶层解析后，messages / tools 子树只在真有消费方需要时才解析，
-	// 且同一请求内只解析一次（视图内缓存）。
-	//
-	// 解析失败（body 不是 JSON 对象）→ viewOK=false，各消费方回落既有空值语义，
-	// 与旧实现「各自解析失败」逐位一致（不引入新的失败模式）。
 	reqView, viewOK := session.ParseRequestView(body)
 	if !viewOK {
-		// 兜底：视图不可用时退化为零值视图（各取值方法返回空值，与旧语义一致）。
 		reqView = session.RequestView{}
 	}
 	p.reqView = reqView
 	p.viewOK = viewOK
+
+	// 对话解读（2026-12-03）：视图可用时就地算一次，纯规则、零模型调用。
+	// 结果只通过响应头 X-YG-* 暴露给客户端，不改发往上游的任何字节。
+	if viewOK {
+		it := interpret(&reqView)
+		p.interp = &it
+		setInterpretHeaders(w, p.interp)
+	}
+	return true
+}
+
+func (h *Handler) prepareChatRequest(w http.ResponseWriter, r *http.Request) (*chatPrep, bool) {
+	p := &chatPrep{}
+
+	// 客户端 IP 提取（F-002：按受信任代理判定；未配置受信任代理时不采信伪造的
+	// X-Forwarded-For，回落 TCP 对端）。透传与否由 upstream.PassthroughIP 决定，
+	// 但这里先保证「采信」这件事是安全的。
+	p.clientIP = extractClientIP(h.cfg.TrustedProxy, r)
+
+	// 读 body（含上限）→ 形状守卫 → 单次视图解析 → 自动解读（抽成独立函数控体量）。
+	if !h.readAndParseBody(w, r, p) {
+		return nil, false
+	}
+	reqView := p.reqView
 
 	// peek 只取 model 的原始字节与 stream 布尔：Model 声明为 json.RawMessage
 	// 是为了判定原始 JSON 类型（missing/null/string/other 四态），不需要对整份
@@ -147,6 +162,14 @@ func (h *Handler) prepareChatRequest(w http.ResponseWriter, r *http.Request) (*c
 	// bareModel 用于选号/粘性/出站 body 重写（前缀是网关侧路由协议，上游只认裸名）。
 	// 裸名 → ("cn", 原串)，CN 现状零回归。
 	realm, bareModel := resolveModel(modelStr)
+	// auto 路由（autoroute.go）：显式请求 auto 时按请求形态选真实模型。
+	// 必须在 applyModelAliases 之前——别名映射针对真实模型名。
+	// 只改显式 auto，其余请求零变化（透明代理底线）。
+	if bareModel == AutoModel {
+		if picked, ok := h.resolveAutoModel(w, &reqView, realm, p); ok {
+			bareModel = picked
+		}
+	}
 	p.realm = realm
 	p.bareModel = bareModel
 
@@ -311,6 +334,13 @@ func (h *Handler) finalErrorOf(
 			// 该做的是换个模型。用 400 + 明确的 code 把不可重试的性质讲清楚。
 			code = "model_unavailable"
 			status = http.StatusBadRequest
+			// 单次 11102 也通知（scope=single）：这可能是「该号没有这个模型」，
+			// 是需要运维换号/换模型的信号，不只是用户选错模型。去抖在 Trigger 层
+			// （同 Kind 5 分钟一次），不会造成风暴。
+			if h.cfg.OnModelBlocked != nil {
+				detail := fmt.Sprintf(`{"model":%q,"scope":"single","reason":%q}`, bareModel, ue.Msg)
+				h.cfg.OnModelBlocked(bareModel, detail)
+			}
 		case upstream.ErrModelForbidden:
 			// 11158 账号类型无模型权限：不是池故障，也不是请求畸形；400 +
 			// 原文（含 requestId）让客户端明确「换号/换模型」的正确方向。
@@ -340,6 +370,14 @@ func (h *Handler) finalErrorOf(
 	// 用 400 而非 503：这是"你选的这个模型当前不可用"，不是"服务端暂时过载"。
 	// 换号重试必然同样失败，客户端不该按可重试错误处理。
 	if modelBlock.Blocked {
+		// 事件通知（super-agent Stage 1）：把「模型全池不可用」交给注入方，
+		// 由它决定是否起一轮运维诊断。非阻塞契约由注入方保证；这里不做重试。
+		// scope=pool 表示多号确认，比单次 11102 的 scope=single 更强。
+		if h.cfg.OnModelBlocked != nil {
+			detail := fmt.Sprintf(`{"model":%q,"scope":"pool","count":%d,"until":%q,"reason":%q}`,
+				bareModel, modelBlock.Count, modelBlock.Until.Format(time.RFC3339), modelBlock.Reason)
+			h.cfg.OnModelBlocked(bareModel, detail)
+		}
 		code = "model_unavailable"
 		// 有上游原文时保留它（含 requestId，用户要拿去向上游反馈），只把"有几个号
 		// 被挡、最早何时解封"这类本地调度信息放进 gateway_hint。
@@ -352,6 +390,11 @@ func (h *Handler) finalErrorOf(
 		}
 		if s := strings.TrimSpace(modelBlock.Reason); s != "" {
 			hint += "; upstream: " + s
+		}
+		// 同档位降级建议（modeltier.go）：11102 之后同组模型往往仍可用，直接告诉
+		// 调用方换哪个，比只说 "try another model" 可执行。只建议、不改路由。
+		if alts := SuggestModelFallback(bareModel); len(alts) > 0 {
+			hint += "; try: " + strings.Join(alts, ", ")
 		}
 		status = http.StatusBadRequest
 	}
@@ -414,6 +457,7 @@ func (h *Handler) prepareOutbound(
 	reqView *session.RequestView,
 	upstreamModel, modelStr, sessKey, turnKey string,
 	conversationReqHeader, traceID string,
+	agentKind string,
 ) outboundPrep {
 	// 系统提示词改写（出站前、轮转前；每个请求一次）。
 	//   - custom：用自有提示词替换客户端 system/developer（从源头消灭 system 指纹误报）。
@@ -423,10 +467,15 @@ func (h *Handler) prepareOutbound(
 	//   - passthrough / append 非降级期：透传客户端原始 system（append 则再插一条网关 system）。
 	// 降级裁决：append 在降级期退化为 replace（Rewrite(Degraded)）——append 带
 	// 指纹原文重试是确定性再撞墙，replace 是一次性最小抢救（issue #129 设计 §4）。
+	// append 对 coding agent 跳过：deepseek-harness 一类自带完整 system（项目规范、
+	// 工具约定、语言策略），网关 persona 是给通用 chat 助手写的，追加会与它的既有
+	// 指令冲突，还白占 ~400 token。append 模式本就不删原 system，跳过不增加指纹
+	// 误报面（2026-12-02 真机流量复核，DSH 937 条无一条命中 11128）。
 	degradedApplied := false
 	if h.cfg.PromptMode == "custom" && h.cfg.PromptText != "" {
 		body = prompt.Rewrite(body, h.cfg.PromptText)
-	} else if h.cfg.PromptMode == "append" && h.cfg.PromptText != "" && !h.degrade.Active() {
+	} else if h.cfg.PromptMode == "append" && h.cfg.PromptText != "" && !h.degrade.Active() &&
+		agentKind != AgentKindDeepSeekHarness {
 		body = prompt.Append(body, h.cfg.PromptText)
 	} else if (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && h.degrade.Active() {
 		body = prompt.Rewrite(body, prompt.Degraded)

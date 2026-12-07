@@ -225,6 +225,29 @@ var Presets = map[string]Preset{
 			Notes:      "额度按模型独立计算、不互通；快照版与别名各算一份",
 		},
 	},
+	// 火山方舟 Ark（OpenAI 兼容 /chat/completions）。
+	//
+	// base_url 有两条，**用错会多花钱**（官方 Coding Plan 文档原文：请勿使用
+	// /api/v3，接入会产生额外费用）：
+	//   - 按量计费：https://ark.cn-beijing.volces.com/api/v3
+	//   - Coding Plan 订阅：https://ark.cn-beijing.volces.com/api/coding/v3
+	// preset 默认按量入口；订阅用户必须显式覆盖 base_url。
+	//
+	// 模型 ID 带日期后缀（如 -260915），方舟会定期下线旧版本（1-6-250615 已标
+	// 即将下线）；用前重拉 /v1/models 核对，别把这份名单当长期契约。
+	"ark": {
+		ID:      "ark",
+		Kind:    KindArk,
+		Quota:   QuotaMetered,
+		BaseURL: "https://ark.cn-beijing.volces.com/api/v3",
+		Models: []string{
+			"doubao-seed-evolving",
+			"doubao-seed-2-1-pro-260915",
+			"doubao-seed-2-0-lite-260428",
+			"doubao-seed-2-0-mini-260428",
+		},
+		Notes: "按量入口 /api/v3；Coding Plan 订阅必须改 base_url 为 /api/coding/v3（官方明确 /api/v3 会额外扣费）；模型 ID 以控制台为准，旧版本会下线",
+	},
 }
 
 // LookupPreset 返回预设副本（Models 切片与 Free 指针都复制，调用方可安全覆盖——

@@ -308,7 +308,7 @@ type ModelBlockStatus struct {
 	Count   int       // 因此被挡的账号数
 }
 
-// ModelBlocked 报告该模型是否在全池范围内被模型级冷却挡住。
+// ModelBlocked 报告该模型在**调用方可选范围**（realm/group）内是否被模型级冷却挡住。
 //
 // 为什么需要它：选号失败时客户端只会拿到 no_healthy_account（"没有可用账号"），
 // 但真实原因常常是「号都在、只是都对这个模型关闭」。两者对调用方的处置完全不同
@@ -316,29 +316,37 @@ type ModelBlockStatus struct {
 // （lastErr 非空），一旦负缓存写入，后续请求 lastErr 为空，就只剩"池子没号"
 // （issue #102 附带发现 1）。上游原文与解封时间在那里被丢掉。
 //
-// 跨 realm 判定：调用方失败前已依次尝试过各域，所以只要有**任意**账号还能服务该
-// 模型，就不能算全池阻塞 —— 此时返回 Blocked=false，让上层继续用原有的
-// no_healthy_account 文案（选号失败另有原因：在途占满/积分保底/账号级冷却）。
+// 范围必须与选号同口径（PickExcludingForRealmGroupClass）：realm/group 空 = 不限。
+// 只看全池是不够的——realm=cn 的 key 选不到 global 号，若仍拿全池判定，global 号
+// 「还能服务」会让 Blocked=false，错误退化成 503 no_healthy_account；客户端按可重试
+// 处理继续打同一模型，反而加剧上游 6004（2026-12-05 生产实锤：cn 两号全冷却、
+// global 正常，DSH 收到 503 后反复重试）。范围为空时保持原全池语义（零回归）。
 //
 // 口径必须与选号一致：用 modelCooled 而非直接查 map，这样 AuditOnly 条目
 // （只审计不拦截）不会被误报成阻塞。
-func (p *Pool) ModelBlocked(model string) ModelBlockStatus {
+func (p *Pool) ModelBlocked(model, realm, group string) ModelBlockStatus {
 	if model == "" {
 		return ModelBlockStatus{}
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	now := time.Now()
+	g := p.guardsAt(now, realm, group)
 
 	var st ModelBlockStatus
 	for _, e := range p.byUID {
+		// 不在该 key 可选范围内：它的可用性不能证明「这个 key 有号可用」，
+		// 也不能算进被挡账号数。
+		if !g.realmOK(e) {
+			continue
+		}
 		// 暂停选号（paused）号与禁用号同口径跳过：它此刻不可选，「能服务」的
 		// 证明不成立——否则一个暂停的健康号会掩盖「其余号全被模型级冷却挡住」。
 		if e.disabled || e.paused {
 			continue // 禁用/暂停号不参与：它们的不可用与模型无关
 		}
 		if !e.modelCooled(now, model) {
-			// 还有账号能服务这个模型 → 不是模型级阻塞。
+			// 范围内还有账号能服务这个模型 → 不是模型级阻塞。
 			return ModelBlockStatus{}
 		}
 		st.Count++
@@ -353,7 +361,7 @@ func (p *Pool) ModelBlocked(model string) ModelBlockStatus {
 		}
 	}
 	if st.Count == 0 {
-		// 池里压根没有非禁用账号：这是"真的没号"，不是模型问题。
+		// 该范围内压根没有可选账号：这是"真的没号"（或范围写错），不是模型问题。
 		return ModelBlockStatus{}
 	}
 	st.Blocked = true

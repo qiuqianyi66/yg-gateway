@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/banner.png" alt="YG Gateway — 多个 CodeBuddy 账号汇聚成一个 OpenAI / Anthropic 兼容端点" width="100%">
+<img src="docs/assets/banner-paper.jpg" alt="YG Gateway — 多个 CodeBuddy 账号汇聚成一个 OpenAI / Anthropic 兼容端点" width="100%">
 
 # YG Gateway
 
@@ -51,13 +51,13 @@
 
 | 项 | 值 |
 |---|---|
-| 语言 / 工具链 | Go 1.27.3（要求 ≥ 1.27.2，更早版本带 9 个标准库 CVE） |
+| 语言 / 工具链 | Go 1.27.4（要求 ≥ 1.27.2，更早版本带 9 个标准库 CVE） |
 | 分发形态 | 单二进制，Windows / Linux / macOS 五平台预编译包，**无需 Node / Python / Docker** |
 | 体积 | 约 11 MB（exe 含 `go:embed` 打进的面板 JS/CSS 与图标） |
 | 直接依赖 | 仅 1 个（`github.com/redis/go-redis`，且 Redis 完全可选；无 Redis 走纯内存） |
 | 上游协议 | 腾讯 CodeBuddy（GitHub Copilot 同源协议），可叠加任意 OpenAI 兼容备用上游 |
 | 对外协议 | OpenAI 兼容 + Anthropic 兼容，流式 SSE 与非流式都支持 |
-| 代码规模 | 31 个 Go 包（26 个有测试；4 个 CLI 入口 + `internal/provider` 无测试文件），约 10 万行（含测试），测试全绿 + `-race` 由 CI 跑 |
+| 代码规模 | 32 个 Go 包（29 个有测试；4 个 CLI 入口 + `internal/provider` 无测试文件），约 11.5 万行（476 个 .go 文件，含测试），测试全绿 + `-race` 由 CI 跑 |
 | 遥测 | **零**——无版本检查、无激活校验、无埋点、无回连 |
 | License | MIT |
 
@@ -128,7 +128,7 @@
     </td>
     <td align="center" width="50%">
       <b>📋 工程治理可审计</b><br/>
-      <code>.harness/</code> 下红线 + ADR + 变更追踪，每个改动可追溯。31 个 Go 包（26 个有测试）全绿，前端 node 断言回归，依赖方向与体量棘轮机器校验。
+      <code>.harness/</code> 下红线 + ADR + 变更追踪，每个改动可追溯。32 个 Go 包（29 个有测试）全绿，前端 node 断言回归，依赖方向与体量棘轮机器校验。
     </td>
   </tr>
 </table>

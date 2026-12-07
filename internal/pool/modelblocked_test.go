@@ -28,7 +28,7 @@ func TestModelBlockedAllAccountsCooled(t *testing.T) {
 	}
 	p.mu.Unlock()
 
-	st := p.ModelBlocked("glm-5.3")
+	st := p.ModelBlocked("glm-5.3", "", "")
 	if !st.Blocked {
 		t.Fatalf("全部账号冷却时 Blocked 应为 true，得到 %+v", st)
 	}
@@ -56,7 +56,7 @@ func TestModelBlockedOneAccountStillServes(t *testing.T) {
 	}
 	p.mu.Unlock()
 
-	if st := p.ModelBlocked("glm-5.3"); st.Blocked {
+	if st := p.ModelBlocked("glm-5.3", "", ""); st.Blocked {
 		t.Fatalf("u2 仍可服务该模型，不应判定为模型级阻塞：%+v", st)
 	}
 	// 但 u2 对该模型无冷却这一点必须是真的（防止测试自身构造错误）。
@@ -81,7 +81,7 @@ func TestModelBlockedDisabledDoesNotCount(t *testing.T) {
 	p.byUID["u2"].disabled = true // 唯一还能服务的号被禁用了
 	p.mu.Unlock()
 
-	st := p.ModelBlocked("glm-5.3")
+	st := p.ModelBlocked("glm-5.3", "", "")
 	if !st.Blocked {
 		t.Fatalf("除禁用号外全部冷却 → 应判定为模型级阻塞，得到 %+v", st)
 	}
@@ -101,7 +101,7 @@ func TestModelBlockedAuditOnlyNotBlocking(t *testing.T) {
 	}
 	p.mu.Unlock()
 
-	if st := p.ModelBlocked("glm-5.3"); st.Blocked {
+	if st := p.ModelBlocked("glm-5.3", "", ""); st.Blocked {
 		t.Fatalf("AuditOnly 条目不得判定为阻塞：%+v", st)
 	}
 }
@@ -116,7 +116,7 @@ func TestModelBlockedExpiredNotBlocking(t *testing.T) {
 	}
 	p.mu.Unlock()
 
-	if st := p.ModelBlocked("glm-5.3"); st.Blocked {
+	if st := p.ModelBlocked("glm-5.3", "", ""); st.Blocked {
 		t.Fatalf("已过期冷却不得判定为阻塞：%+v", st)
 	}
 }
@@ -126,12 +126,12 @@ func TestModelBlockedExpiredNotBlocking(t *testing.T) {
 func TestModelBlockedEmptyInputs(t *testing.T) {
 	p := New("")
 	// 空池
-	if st := p.ModelBlocked("glm-5.3"); st.Blocked {
+	if st := p.ModelBlocked("glm-5.3", "", ""); st.Blocked {
 		t.Fatalf("空池不应判定为模型阻塞：%+v", st)
 	}
 	// 空模型名
 	p.Add(&auth.Auth{UID: "u1"})
-	if st := p.ModelBlocked(""); st.Blocked {
+	if st := p.ModelBlocked("", "", ""); st.Blocked {
 		t.Fatalf("空模型名不应判定为模型阻塞：%+v", st)
 	}
 }
@@ -143,7 +143,7 @@ func TestModelBlockedThenClear(t *testing.T) {
 	p.Add(&auth.Auth{UID: "u1"})
 
 	p.BlockModelBackoff("u1", "glm-5.3", "11102 model [glm-5.3] service info not found")
-	st := p.ModelBlocked("glm-5.3")
+	st := p.ModelBlocked("glm-5.3", "", "")
 	if !st.Blocked || st.Count != 1 {
 		t.Fatalf("写入负缓存后应阻塞：%+v", st)
 	}
@@ -152,7 +152,7 @@ func TestModelBlockedThenClear(t *testing.T) {
 	}
 
 	p.BlockModelClear("u1", "glm-5.3")
-	if st := p.ModelBlocked("glm-5.3"); st.Blocked {
+	if st := p.ModelBlocked("glm-5.3", "", ""); st.Blocked {
 		t.Fatalf("清除后不应再阻塞：%+v", st)
 	}
 }
@@ -171,11 +171,63 @@ func TestModelBlockedPausedDoesNotMaskBlock(t *testing.T) {
 	p.byUID["u2"].paused = true // 唯一「健康」的号在暂停让位
 	p.mu.Unlock()
 
-	st := p.ModelBlocked("glm-5.3")
+	st := p.ModelBlocked("glm-5.3", "", "")
 	if !st.Blocked {
 		t.Fatalf("暂停号不得掩盖模型级阻塞：%+v", st)
 	}
 	if st.Count != 1 {
 		t.Errorf("Count=%d want 1（暂停号不计入）", st.Count)
+	}
+}
+
+// TestModelBlockedRealmScoped realm 绑定的 key 只看自己域：cn 两号全被模型冷却、
+// global 号同模型可用时，realm=cn 必须判阻塞——否则错误退化成 503
+// no_healthy_account，客户端按可重试处理反复打同一模型，加剧上游 6004
+// （2026-12-05 生产实锤：DSH 收到 503 后无退避重试）。
+func TestModelBlockedRealmScoped(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "cn1"})
+	p.Add(&auth.Auth{UID: "cn2"})
+	p.Add(&auth.Auth{UID: "g1", Domain: "example.workbuddy.ai"}) // Realm()=global
+	p.mu.Lock()
+	for _, uid := range []string{"cn1", "cn2"} {
+		p.byUID[uid].modelCooldowns = map[string]modelCooldown{
+			"deepseek-v4.1-flash": {Until: time.Now().Add(5 * time.Minute), Reason: "6004 model rate limit"},
+		}
+	}
+	p.mu.Unlock()
+
+	// cn 域全灭 → 必须判阻塞；global 可用不构成该 key 的「还有号」证明。
+	st := p.ModelBlocked("deepseek-v4.1-flash", "cn", "")
+	if !st.Blocked || st.Count != 2 {
+		t.Fatalf("realm=cn 全灭应判定阻塞且 Count=2，得到 %+v", st)
+	}
+	// global 域仍有 g1 → 不阻塞。
+	if st := p.ModelBlocked("deepseek-v4.1-flash", "global", ""); st.Blocked {
+		t.Fatalf("realm=global 有可用号，不应阻塞：%+v", st)
+	}
+	// 不限定域（旧全池口径）→ 仍有 g1 可用，不阻塞（零回归）。
+	if st := p.ModelBlocked("deepseek-v4.1-flash", "", ""); st.Blocked {
+		t.Fatalf("不限域时应看到 g1 可用，不阻塞：%+v", st)
+	}
+}
+
+// TestModelBlockedGroupScoped group 绑定的 key 同理：组内全灭即算阻塞，
+// 组外有号不能掩盖（与选号 realmOK 的同一条 group 谓词）。
+func TestModelBlockedGroupScoped(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "a1", Group: "teamA"})
+	p.Add(&auth.Auth{UID: "b1", Group: "teamB"})
+	p.mu.Lock()
+	p.byUID["a1"].modelCooldowns = map[string]modelCooldown{
+		"glm-5.3": {Until: time.Now().Add(time.Hour), Reason: "11102 ..."},
+	}
+	p.mu.Unlock()
+
+	if st := p.ModelBlocked("glm-5.3", "", "teamA"); !st.Blocked || st.Count != 1 {
+		t.Fatalf("teamA 组内全灭应判定阻塞，得到 %+v", st)
+	}
+	if st := p.ModelBlocked("glm-5.3", "", "teamB"); st.Blocked {
+		t.Fatalf("teamB 的 b1 可用，不应阻塞：%+v", st)
 	}
 }

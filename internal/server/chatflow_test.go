@@ -170,5 +170,25 @@ func TestChatCompletionsBehaviorSnapshot(t *testing.T) {
 		if !strings.Contains(rec.Body.String(), "no_healthy_account") {
 			t.Errorf("本地调度错误应报 no_healthy_account，got=%s", rec.Body.String())
 		}
+		// 池层拒绝要带退避值：没有它，agent 客户端会立刻重试把并发槽越打越满
+		// （2026-12-01 21:56 实案：30 秒 24 条 503，全部 acct=- 、耗时 109-190ms）。
+		if got := rec.Header().Get("Retry-After"); got != "2" {
+			t.Errorf("池层 503 应带 Retry-After: 2，got=%q", got)
+		}
+	})
+
+	t.Run("8 上游错误不带 Retry-After", func(t *testing.T) {
+		// 上游 5xx 的语义不是「稍后再来」，不能给客户端退避假象。
+		up := newFakeUpstream(t, func(string) (int, string, bool) {
+			return 500, `{"code":50001,"msg":"boom"}`, false
+		})
+		h := NewHandler(Config{
+			Pool:     testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999}),
+			Upstream: up,
+		})
+		rec := doChat(t, h, "", okBody)
+		if got := rec.Header().Get("Retry-After"); got != "" {
+			t.Errorf("上游错误不应带 Retry-After，got=%q", got)
+		}
 	})
 }

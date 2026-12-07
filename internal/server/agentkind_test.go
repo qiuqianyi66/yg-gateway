@@ -13,6 +13,10 @@ func TestClassifyAgentKind(t *testing.T) {
 		{"claude-cli", "claude-cli/1.0.60 (external, cli)", "claude_code"},
 		{"claude-code dash", "claude-code/0.2.0", "claude_code"},
 		{"codex cli", "codex_cli_rs/0.1.20250101", "codex"},
+		// 真实抓到的 DSH UA（2026-11-30/12-01 生产 reqlog，937 条）：之前落 other。
+		{"deepseek harness", "deepseek-harness/0.2.2-rc.5 (+https://github.com/deepseek-ai/deepseek-harness) dsh-profile/desktop", "deepseek_harness"},
+		{"deepseek harness bare", "deepseek-harness/0.2.2", "deepseek_harness"},
+		{"dsh profile only", "something/1.0 dsh-profile/cli", "deepseek_harness"},
 		{"openai python", "OpenAI/Python 1.55.0", "openai_sdk"},
 		{"openai node", "openai-node/4.0.0", "openai_sdk"},
 		{"anthropic python", "anthropic-sdk-python/0.40.0", "anthropic_sdk"},

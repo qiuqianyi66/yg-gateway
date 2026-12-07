@@ -59,6 +59,8 @@ func (run *chatRun) serveProviderCompat(w http.ResponseWriter, r *http.Request, 
 	if err != nil {
 		log.Printf("[provider] 出站失败 provider=%s acct=%s model=%s err=%v",
 			pid, logfmt.Label(acct.UID, acct.Nickname), bareModel, err)
+		// 传输层失败（超时/断网/半死连接）= 上游抖，按 transient 处置（喂熔断）。
+		run.lastProviderFail = &providerFailure{Kind: pfTransient, Reason: "transport"}
 		// 客户端取消由调用方在 r.Context() 上优先判定；其余传输失败保留为末端
 		// upstream_error，不能退化成“池里没有可用号”（排障方向完全不同）。
 		if r.Context().Err() == nil {
@@ -76,9 +78,12 @@ func (run *chatRun) serveProviderCompat(w http.ResponseWriter, r *http.Request, 
 	if resp.StatusCode >= 400 {
 		// 忽略：错误响应 body 只用于日志截断，读失败不影响「状态码已表达失败」的判定。
 		b, _ := io.ReadAll(resp.Body)
-		log.Printf("[provider] 上游错误 provider=%s acct=%s model=%s status=%d body=%s",
+		ra, _ := upstream.ParseRetryAfter(resp.Header)
+		// F15 判定矩阵：429/404 不是账号的错，不许记到账号头上（见 providerfail.go）。
+		run.lastProviderFail = classifyProviderFailure(resp.StatusCode, string(b), ra)
+		log.Printf("[provider] 上游错误 provider=%s acct=%s model=%s status=%d verdict=%s body=%s",
 			pid, logfmt.Label(acct.UID, acct.Nickname), bareModel, resp.StatusCode,
-			logfmt.Truncate(string(b), 200))
+			run.lastProviderFail.Kind, logfmt.Truncate(string(b), 200))
 		// 与 codebuddy 路径同语义：保留最后一次 provider 上游错误，末端 finalErrorOf
 		// 才能透传原文/requestId；否则多 provider 的 5xx 全部变成 no_healthy_account。
 		run.lastErr = &upstream.Error{

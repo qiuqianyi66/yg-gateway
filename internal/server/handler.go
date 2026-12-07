@@ -59,6 +59,16 @@ type Config struct {
 	// （modelList 不列 global 名单）。
 	GlobalEnabled bool
 
+	// OnModelBlocked 模型级不可用回调（可选；nil = 不通知）。
+	// 由 cmd/server 注入，把「该模型在所有账号上冷却」事件交给 opsagent runtime；
+	// server 不 import opsagent（边界约束），只依赖这个窄函数签名。
+	// model 是裸模型名，detail 是 JSON（count/until/reason）。必须非阻塞。
+	OnModelBlocked func(model, detail string)
+
+	// SelfCall 分类器自调用参数（classifier.go，蒸馏自 magpie）；nil = 分类器关闭。
+	// 只在 model=auto 的请求上触发，免费模型 + 2 秒超时 + 失败降级。
+	SelfCall *SelfCallConfig
+
 	// Usage 逐请求用量记录器（可选；nil = 不记录）。
 	// 在 recordAttempt 这一唯一汇聚点调用，因此流式/非流式、成功/失败都会计入，
 	// 且与 pool 的每账号累计器同源，两条口径不会漂移。
@@ -283,6 +293,8 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("POST /v1/messages", h.withAuth(h.anthropicMessages))
 	h.mux.HandleFunc("POST /v1/messages/count_tokens", h.withAuth(h.countTokens)) // ROADMAP v3 V3-1
 	h.mux.HandleFunc("POST /v1/responses", h.withAuth(h.responses))               // F8（REQ-responses-endpoint-2026-10-28）
+	// /v1/interpret：对话解读（纯规则、零模型调用）。只读观察，不参与主链路。
+	h.mux.HandleFunc("POST /v1/interpret", h.withAuth(h.rateLimited(h.interpret)))
 	h.mux.HandleFunc("GET /v1/models", h.withAuth(h.rateLimited(h.models)))
 	h.mux.HandleFunc("GET /status", h.withAuth(h.rateLimited(h.status)))
 	// /metrics：Prometheus 文本导出（F-710）。与 /status 同鉴权口径——指标含
@@ -746,7 +758,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 的 prepareOutbound——三件事都在轮转循环之外只做一次，循环内每次出站复用同一
 	// 份 body 与同一组会话头（换号/重试/降级都不发散）。
 	ob := h.prepareOutbound(body, &reqView, upstreamModel, modelStr, sessKey, turnKey,
-		r.Header.Get("X-Conversation-Request-ID"), r.Header.Get("X-Trace-ID"))
+		r.Header.Get("X-Conversation-Request-ID"), r.Header.Get("X-Trace-ID"),
+		ClassifyAgentKind(r.UserAgent()))
 	body, chatMeta := ob.body, ob.chatMeta
 	// degradedApplied 只在轮转循环内被读取/再置位，故直接挂到 run 上，
 	// 不在主函数保留一个很快就会变成"声明未使用"的局部变量。
@@ -797,6 +810,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 且「分类/文案」与「轮转/响应写回」不再绞在一起（本轮修 11133 分类时正是被
 	// 这层绞合绊住的：想看分类得先穿过整个轮转循环）。
 	status, code, msg, hint := h.finalErrorOf(run.lastErr, run.modelBlock, run.groupFilteredOut, authKey, bareModel, run.hasImage())
+	// 池层拒绝（一个字节都没往上游发）时告知退避间隔：这类 503 只要几十毫秒
+	// 就返回，客户端（尤其是 agent）看到「服务端暂时不可用」往往立刻重试，
+	// 于是把并发槽越打越满——2026-12-01 21:56 的 30 秒 24 条 503 就是这种雪崩
+	// （全部 acct=- 、耗时 109-190ms）。Retry-After 是标准语义，不改变任何已有
+	// 行为，只是给客户端一个能遵守的退避值。上游错误/超时/模型阻塞不加：它们
+	// 的语义不是「稍后再来」。
+	if status == http.StatusServiceUnavailable && code == "no_healthy_account" {
+		w.Header().Set("Retry-After", "2")
+	}
 	writeOpenAIErrorHint(w, status, code, msg, hint)
 	st.status = status
 	st.outcome = reqlog.OutcomeHTTPError

@@ -3,8 +3,14 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"log"
+	"net"
+	"net/http"
 	"os"
 	"time"
 
@@ -118,7 +124,12 @@ func buildHTTPRuntime(d httpRuntimeDeps) (*server.Handler, *upstream.DriftMonito
 		Pool:     d.p,
 		Upstream: d.up,
 		APIKey:   d.cfg.APIKey,
-		Session:  d.sessRouter,
+		// 分类器自调用（classifier.go，蒸馏自 magpie）：只在 model=auto 时触发。
+		// 出站 HTTP 放在这里（R6：internal/ 不发出站）；与 opsagent_model.go 同模式。
+		SelfCall: newSelfCall(d.cfg),
+		// 模型全池不可用 → opsagent 事件（super-agent Stage 1）；runtime 关闭时 nil。
+		OnModelBlocked: opsModelBlockedHook(d.opsRuntime),
+		Session:        d.sessRouter,
 		// 内容派生会话键开关（ADR-004）：关闭后只有显式会话标识才粘性。
 		DisableSessionDerive: !d.cfg.SessionStickyDerive,
 		StickyCount:          d.sessCount,
@@ -171,4 +182,74 @@ func buildHTTPRuntime(d httpRuntimeDeps) (*server.Handler, *upstream.DriftMonito
 	// F6：handler 创建后把 per-key RPM 快照接线给 panel（晚绑定闭包）。
 	keyRPMStatsFn = func() any { return h.KeyRPMStats() }
 	return h, driftMon
+}
+
+// newSelfCall 构造分类器自调用配置（classifier.go，蒸馏自 magpie）：只在 model=auto
+// 时触发。出站 HTTP 放在 cmd（R6：internal/ 不发出站），与 opsagent_model.go 同模式。
+//
+// key 用 internalAPIKey 挑一个能调 ClassifierModel 的（免费模型，零积分）；
+// 挑不到返回 nil → 分类器静默关闭（Source=off），路由不受影响。
+func newSelfCall(cfg *Config) *server.SelfCallConfig {
+	if cfg.APIKey == "" && len(cfg.APIKeys) == 0 {
+		return nil
+	}
+	// listen 可能是 ":7863" / "0.0.0.0:7863" / "127.0.0.1:7863"：统一取端口号。
+	// 旧写法 TrimPrefix(":") 对 "127.0.0.1:7863" 不生效，会拼出
+	// "http://127.0.0.1:127.0.0.1:7863/..." 的非法 URL（2026-12-03 生产实测根因）。
+	_, port, err := net.SplitHostPort(cfg.Listen)
+	if err != nil || port == "" {
+		port = "7863"
+	}
+	key := internalAPIKey(cfg, server.ClassifierModel)
+	if key == "" {
+		return nil
+	}
+	endpoint := "http://127.0.0.1:" + port + "/v1/chat/completions"
+	client := &http.Client{Timeout: 5 * time.Second}
+	return &server.SelfCallConfig{
+		Classify: func(ctx context.Context, system, user string) (string, error) {
+			body, err := json.Marshal(map[string]any{
+				"model": server.ClassifierModel,
+				"messages": []map[string]string{
+					{"role": "system", "content": system},
+					{"role": "user", "content": user},
+				},
+				"max_tokens":  server.ClassifyMaxTokens,
+				"temperature": 0,
+			})
+			if err != nil {
+				return "", err
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+			if err != nil {
+				return "", err
+			}
+			req.Header.Set("Authorization", "Bearer "+key)
+			req.Header.Set("Content-Type", "application/json")
+			// 与 magpie 的 RouterAgent 同语义：分类流量有独立标识，便于日志区分。
+			req.Header.Set("User-Agent", "yg-gateway-classifier/1")
+			resp, err := client.Do(req)
+			if err != nil {
+				return "", err
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return "", fmt.Errorf("status %d", resp.StatusCode)
+			}
+			var out struct {
+				Choices []struct {
+					Message struct {
+						Content string `json:"content"`
+					} `json:"message"`
+				} `json:"choices"`
+			}
+			if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+				return "", err
+			}
+			if len(out.Choices) == 0 {
+				return "", fmt.Errorf("no choices")
+			}
+			return out.Choices[0].Message.Content, nil
+		},
+	}
 }

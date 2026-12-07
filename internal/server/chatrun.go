@@ -64,6 +64,10 @@ type chatRun struct {
 	modelBlock       pool.ModelBlockStatus
 	groupFilteredOut bool
 	lastErr          error
+	// lastProviderFail 非 codebuddy 出站最近一次失败的判定（F15，providerfail.go）。
+	// 由 serveProviderCompat 写入、轮转循环消费一次即清空：429/404 这类"不是账号的错"
+	// 的失败不许喂熔断计数（否则换 key 换号都无效，还误伤健康号）。
+	lastProviderFail *providerFailure
 
 	// heldUID 当前持有的在途租约（空串 = 未持有）。
 	// 由 releaseHeld/fail 维护；defer 兜底也用同一字段。
@@ -280,7 +284,18 @@ func (run *chatRun) rotateAndServe(w http.ResponseWriter, r *http.Request, chatM
 				run.fail(acct.UID)
 				return true
 			}
-			h.cfg.Pool.NoteError(acct.UID)
+			// F15 判定矩阵：只有「上游抖 / 凭证失效」才喂账号熔断计数。
+			// 429 是出口 IP 的免费额度窗、404 是模型下线、其余 4xx 是请求的问题——
+			// 记到账号头上会导致换 key 换号都无效，还误伤健康号（见 providerfail.go）。
+			pf := run.lastProviderFail
+			run.lastProviderFail = nil
+			if pf == nil {
+				pf = &providerFailure{Kind: pfTransient, Reason: "provider outbound failed"}
+			}
+			if !h.noteProviderFailure(acct.UID, pf) {
+				log.Printf("INFO: [provider] 不罚账号 verdict=%s window=%s provider=%s acct=%s model=%s",
+					pf.Kind, pf.EffectiveWindow(), acct.ProviderID(), logfmt.Label(acct.UID, acct.Nickname), run.bareModel)
+			}
 			run.fail(acct.UID)
 			if !rotateBackoff(i, r.Context()) {
 				break
@@ -378,9 +393,15 @@ func (run *chatRun) selectAccount(i int, r *http.Request) (*auth.Auth, selectOut
 		//   (b) 号都在，但每个号都对这个模型处于模型级冷却（11102/6004）。
 		// 两者此前都报 no_healthy_account，导致「模型不可用」被读成「号全挂了」。
 		// 在这里取一次快照，供下方错误构造区分（issue #102 附带发现 1）。
-		run.modelBlock = h.cfg.Pool.ModelBlocked(bareModel)
+		// 必须带上本请求的 realm/group：与选号同范围，否则别的域有号会让判定
+		// 返回 false，错误退化成 503 让客户端无退避重试（2026-12-05）。
+		group := ""
+		if authKey != nil {
+			group = authKey.Group
+		}
+		run.modelBlock = h.cfg.Pool.ModelBlocked(bareModel, realm, group)
 		// P1-B：key 绑定了账号组但组里没号可选 → 标记，错误 hint 里给运维提示。
-		if authKey != nil && authKey.Group != "" {
+		if group != "" {
 			run.groupFilteredOut = true
 		}
 		return nil, selectAbort

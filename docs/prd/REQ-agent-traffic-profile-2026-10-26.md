@@ -41,6 +41,7 @@
 |---|---|---|
 | `claude_code` | `claude-cli` 或 `claude-code` | `claude-cli/1.0.x (external, cli)` |
 | `codex` | `codex` | `codex_cli_rs/...` |
+| `deepseek_harness` | `deepseek-harness` / `dsh-profile/` | `deepseek-harness/0.2.2-rc.5 (...github.com/deepseek-ai/deepseek-harness) dsh-profile/desktop` |
 | `openai_sdk` | `openai-python` / `openai-node` / `openai-go` | `OpenAI/Python 1.x` |
 | `anthropic_sdk` | `anthropic-` / `anthropic-sdk` | `anthropic-sdk-python/...` |
 | `browser` | `mozilla/` | 人类浏览器 |
