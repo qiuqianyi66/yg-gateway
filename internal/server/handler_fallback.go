@@ -81,6 +81,12 @@ func (h *Handler) forwardToOne(w http.ResponseWriter, r *http.Request, body []by
 	if committed != nil && *committed {
 		return false
 	}
+	// F8 本地闸：端点冷却期内直接跳过（0 出站），级联语义保留——继续试下一个端点。
+	gateKey := "fallback:" + ep.BaseURL
+	if okGate, wait, rateWindow := h.providerGate.allow(gateKey, time.Now()); !okGate {
+		log.Printf("[fallback] 跳过冷却中的端点 endpoint=%s wait=%s rate_window=%v", ep.BaseURL, wait.Round(time.Second), rateWindow)
+		return false
+	}
 	compat := upstream.OpenAICompatEndpoint{BaseURL: ep.BaseURL, APIKey: ep.APIKey}
 	timeout := time.Duration(ep.TimeoutSeconds) * time.Second
 	if timeout <= 0 {
@@ -93,6 +99,7 @@ func (h *Handler) forwardToOne(w http.ResponseWriter, r *http.Request, body []by
 	resp, err := compat.Do(ctx, bytes.NewReader(body), r.Header.Get("Accept"))
 	if err != nil {
 		log.Printf("[fallback] 转发到备用源失败 endpoint=%s model=%s err=%v", compat.BaseURL, model, err)
+		h.providerGate.noteFailure(gateKey, &providerFailure{Kind: pfTransient, Reason: "fallback transport"}, time.Now())
 		return false
 	}
 	defer resp.Body.Close()
@@ -120,9 +127,11 @@ func (h *Handler) forwardToOne(w http.ResponseWriter, r *http.Request, body []by
 			// 已写 header，不能再改状态码；但必须让调用方知道这次转发没走完。
 			log.Printf("[fallback] 备用源流式转发中断 endpoint=%s model=%s status=%d bytes=%d err=%v",
 				compat.BaseURL, model, resp.StatusCode, n, cerr)
+			h.providerGate.noteFailure(gateKey, &providerFailure{Kind: pfTransient, Reason: "fallback stream interrupted"}, time.Now())
 			return false
 		}
 		log.Printf("[fallback] 已转发(stream) endpoint=%s model=%s status=%d bytes=%d", compat.BaseURL, model, resp.StatusCode, n)
+		h.providerGate.noteSuccess(gateKey)
 		return true
 	}
 	// 非 stream：先读全部 body → 解析 usage / 实际模型名 → 再写头。
@@ -132,6 +141,7 @@ func (h *Handler) forwardToOne(w http.ResponseWriter, r *http.Request, body []by
 		// 同上：读不全不是成功。返回 false 让调用方走既有错误路径
 		// （返回值语义：true = 已写出完整响应）。
 		log.Printf("[fallback] 备用源响应读取失败 endpoint=%s model=%s err=%v", compat.BaseURL, model, err)
+		h.providerGate.noteFailure(gateKey, &providerFailure{Kind: pfTransient, Reason: "fallback read failed"}, time.Now())
 		return false
 	}
 	// 200 才解析 usage（错误响应没有 usage 字段）。
@@ -172,5 +182,6 @@ func (h *Handler) forwardToOne(w http.ResponseWriter, r *http.Request, body []by
 	// 忽略：响应可能已部分写出，客户端断连后写失败无法补救或重试，不影响已提交状态（判据①）。
 	_, _ = w.Write(respBody)
 	log.Printf("[fallback] 已转发 endpoint=%s model=%s status=%d", compat.BaseURL, model, resp.StatusCode)
+	h.providerGate.noteSuccess(gateKey)
 	return true
 }

@@ -296,6 +296,26 @@ func (run *chatRun) rotateAndServe(w http.ResponseWriter, r *http.Request, chatM
 		// 错误帧分类是 WorkBuddy 协议专属）。失败 NoteError + 释放租约 + 换号。
 		attemptStarted := time.Now()
 		if ep, ok := h.cfg.Providers[acct.ProviderID()]; ok {
+			pid := acct.ProviderID()
+			// F8 本地闸：provider 冷却期内直接拒绝、0 出站。429 额度窗回 429 语义
+			//（Retry-After=剩余窗口），5xx 熔断回 503；两者都不罚账号——是通道/出口
+			// 的问题，换号换 key 都救不了（F15 判词：不罚账号）。
+			if okGate, wait, rateWindow := h.providerGate.allow(pid, time.Now()); !okGate {
+				kind, status, msg := upstream.ErrProvider, http.StatusServiceUnavailable,
+					"provider breaker open (local reject, no outbound)"
+				if rateWindow {
+					kind, status, msg = upstream.ErrSoftRate, http.StatusTooManyRequests,
+						"provider free-tier window active (local reject, no outbound)"
+				}
+				log.Printf("INFO: [provider] 本地拒绝(0 出站) provider=%s reason=%s wait=%s model=%s",
+					pid, msg, wait.Round(time.Second), run.bareModel)
+				run.lastErr = &upstream.Error{Kind: kind, Status: status, Msg: msg, RetryAfter: wait}
+				run.fail(acct.UID)
+				if !rotateBackoff(i, r.Context()) {
+					break
+				}
+				continue
+			}
 			if run.serveProviderCompat(w, r, acct, ep, attemptStarted) {
 				return true
 			}
@@ -319,6 +339,8 @@ func (run *chatRun) rotateAndServe(w http.ResponseWriter, r *http.Request, chatM
 			if pf == nil {
 				pf = &providerFailure{Kind: pfTransient, Reason: "provider outbound failed"}
 			}
+			// F8：把判定喂给通道级健康闸（连败/额度窗 → 后续请求本地拒绝）。
+			h.providerGate.noteFailure(pid, pf, time.Now())
 			if !h.noteProviderFailure(acct.UID, pf) {
 				log.Printf("INFO: [provider] 不罚账号 verdict=%s window=%s provider=%s acct=%s model=%s",
 					pf.Kind, pf.EffectiveWindow(), acct.ProviderID(), logfmt.Label(acct.UID, acct.Nickname), run.bareModel)

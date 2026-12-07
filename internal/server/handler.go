@@ -272,6 +272,9 @@ type Handler struct {
 	// idem Idempotency-Key 窗口（P1-3；见 idempotency.go）。进程内、不落盘，
 	// NewHandler 无条件创建：不带该请求头时零成本。
 	idem *idemStore
+	// providerGate provider / fallback 端点级健康闸（F8，见 providerhealth.go）：
+	// 冷却期内本地拒绝（0 出站），到期 half-open 单放 1 次试探。进程内状态、重启清零。
+	providerGate *providerGate
 }
 
 // NewHandler 构建 handler。
@@ -292,6 +295,7 @@ func NewHandler(cfg Config) *Handler {
 	h.readonlyRL = cfg.ReadOnlyRateLimit.build()
 	h.keyRPM = newKeyRPMGuard()
 	h.idem = newIdemStore()
+	h.providerGate = newProviderGate()
 	h.guardrail = cfg.Guardrail
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
 	h.mux.HandleFunc("POST /v1/messages", h.withAuth(h.anthropicMessages))

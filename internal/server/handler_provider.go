@@ -154,6 +154,8 @@ func (run *chatRun) serveProviderCompat(w http.ResponseWriter, r *http.Request, 
 // 与 serveStream/serveNonStream 的真成功分支同语义（覆盖旧绑定）。
 func (run *chatRun) noteProviderSuccess(acct *auth.Auth, sessKey string) {
 	run.h.cfg.Pool.NoteSuccess(acct.UID)
+	// F8：通道级健康闸复位（half-open 试探成功/正常成功都算该 provider 活着）。
+	run.h.providerGate.noteSuccess(acct.ProviderID())
 	if sessKey != "" && run.h.cfg.Session != nil {
 		run.h.cfg.Session.Bind(sessKey, acct.UID)
 	}
