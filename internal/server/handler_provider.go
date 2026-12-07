@@ -55,7 +55,7 @@ func (run *chatRun) serveProviderCompat(w http.ResponseWriter, r *http.Request, 
 	ctx, cancel := context.WithTimeout(r.Context(), providerCompatTimeout)
 	defer cancel()
 
-	resp, err := compat.Do(ctx, bytes.NewReader(run.body), r.Header.Get("Accept"))
+	resp, err := compat.Do(ctx, bytes.NewReader(run.outboundBody()), r.Header.Get("Accept"))
 	if err != nil {
 		log.Printf("[provider] 出站失败 provider=%s acct=%s model=%s err=%v",
 			pid, logfmt.Label(acct.UID, acct.Nickname), bareModel, err)

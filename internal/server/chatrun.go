@@ -59,7 +59,12 @@ type chatRun struct {
 	// ---- 阶段④ 的读写状态 ----
 	// body 会被循环内的降级改写替换（passthrough/append 降级期换中性提示词），
 	// 改后的值要交给循环后的 fallbackForward，故需回写。
-	body             []byte
+	body []byte
+	// bodyGen 每次 body 被改写递增；compactBody 按 gen 缓存 F14 的工具结果压缩结果，
+	// 保证一次请求内至多压缩一次（换号重试/流式非流式共用），改写后自动失效重算。
+	bodyGen          int
+	compactBody      []byte
+	compactGen       int
 	tried            map[string]bool
 	modelBlock       pool.ModelBlockStatus
 	groupFilteredOut bool
@@ -106,6 +111,28 @@ func (r *chatRun) requestClass() pool.RequestClass {
 		}
 	}
 	return r.requestClassVal
+}
+
+// outboundBody 返回真正发给上游的 body（F14 工具结果压缩后的版本）。
+// 未开启 features.compact_tool_results 时就是原 body（零回归）。
+// 缓存按 bodyGen 失效：降级重写 body 后 gen 递增，下一次出站重新压缩。
+func (r *chatRun) outboundBody() []byte {
+	if !r.h.cfg.CompactToolResults {
+		return r.body
+	}
+	if r.compactGen == r.bodyGen && r.compactBody != nil {
+		return r.compactBody
+	}
+	out, parts, saved := compactToolResults(r.body)
+	r.compactGen = r.bodyGen
+	if parts == 0 {
+		r.compactBody = r.body
+		return r.compactBody
+	}
+	r.compactBody = out
+	log.Printf("INFO: [compact] tool 结果压缩 parts=%d saved=%dB body=%dB->%dB",
+		parts, saved, len(r.body), len(out))
+	return r.compactBody
 }
 
 // hasImage 惰性判定请求是否携带图片（gateway_hint 用）。
@@ -303,7 +330,7 @@ func (run *chatRun) rotateAndServe(w http.ResponseWriter, r *http.Request, chatM
 			continue
 		}
 		// 客户端 IP 按请求传递（PassthroughIP 开启时注入；消除共享字段竞态）。
-		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, run.body, clientIP, chatMeta)
+		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, run.outboundBody(), clientIP, chatMeta)
 		// 分类信封一次成型：upstream 已在错误路径返回 *upstream.Error（Kind +
 		// Retry-After 头解析）。传输层错误（非 *Error）走抖动换号分支；防御分支
 		// （terr 为 nil 但 status>=400，如 ErrNone 兜底）回落本地 Classify，双保险。
@@ -577,6 +604,7 @@ func (run *chatRun) handleErrorPath(w http.ResponseWriter, i int, r *http.Reques
 			// fallbackForward**都看到新 body。写成局部变量会只在本次调用内生效，
 			// 症状是第二个请求仍带原始 system 指纹（TestContentBlockedTriggersDegradedRetry 抓到）。
 			run.body = prompt.Rewrite(run.body, prompt.Degraded)
+			run.bodyGen++ // 压缩缓存随即失效（outboundBody 按 gen 重算）
 			run.degradedApplied = true
 			delete(tried, acct.UID) // 单账号池也能拿到重试机会（降级重试占一次名额）
 			run.releaseHeld()

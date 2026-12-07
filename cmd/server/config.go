@@ -346,6 +346,10 @@ type Config struct {
 	Features struct {
 		// SanitizeBlacklistFingerprints 出站请求体黑名单指纹脱敏（默认 true；false 完全还原）。
 		SanitizeBlacklistFingerprints bool `json:"sanitize_blacklist_fingerprints"`
+		// CompactToolResults 出站前压缩 role=tool 的大工具结果（F14，默认 false）：
+		// 头 4KB+尾 2KB 保留、中段换占位（原始字节数+sha256 前 8），省 prompt 积分。
+		// 报错/小于 8KB/压后变大 原样放行；装配期字段（重载配置后重建 handler 生效）。
+		CompactToolResults bool `json:"compact_tool_results"`
 	} `json:"features"`
 
 	Prompt struct {
@@ -741,6 +745,11 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_SANITIZE_FINGERPRINTS"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			c.Features.SanitizeBlacklistFingerprints = b
+		}
+	}
+	if v := os.Getenv("WB2A_COMPACT_TOOL_RESULTS"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.Features.CompactToolResults = b
 		}
 	}
 	if v := os.Getenv("WB2A_PROMPT_MODE"); v != "" {

@@ -52,6 +52,10 @@ type Config struct {
 	PromptMode string
 	// PromptText custom 模式下注入的系统提示词文本（来自 config.PromptText）。
 	PromptText string
+	// CompactToolResults 出站前压缩 role=tool 的大结果（F14，features.compact_tool_results）。
+	// 默认 false = 完全保持原行为；装配期字段（改动需重启或配置重载后重建 handler）。
+	// 压缩规则见 toolcompact.go：头尾保留、中段换占位、报错/过小/变大原样放行。
+	CompactToolResults bool
 
 	// GlobalEnabled global realm 路由开关（config global.enabled，缺省 true）。
 	// handler 侧第三道闸（与 main 注入 auth 开关、upstream.GlobalEnabled 呼应）：
@@ -793,7 +797,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 若请求模型在备用源白名单里，把请求原样转发到备用 OpenAI 兼容端点。
 	// 转发成功（非错误响应）就直接 return，不走下面的错误构造。
 	if h.cfg.Fallback != nil && h.cfg.Fallback.Covers(bareModel) {
-		if h.fallbackForward(w, r, run.body, bareModel) {
+		if h.fallbackForward(w, r, run.outboundBody(), bareModel) {
 			st.status = http.StatusOK
 			st.outcome = reqlog.OutcomeSuccess
 			return
