@@ -27,6 +27,7 @@ func buildProviderRouting(cfg *Config, p *pool.Pool) map[string]server.ProviderE
 		providerEndpoints[pc.ID] = server.ProviderEndpoint{
 			BaseURL: pc.BaseURL,
 			APIKey:  pc.APIKey,
+			APIKeys: pc.APIKeys,
 			Kind:    pc.Kind,
 			Quota:   pc.Quota,
 			Models:  pc.Models,
@@ -67,7 +68,7 @@ func ensureProviderAccounts(cfg *Config, p *pool.Pool) {
 		}
 	}
 	for _, pc := range cfg.Providers {
-		if !pc.Enabled || strings.TrimSpace(pc.APIKey) == "" || existing[pc.ID] {
+		if !pc.Enabled || (strings.TrimSpace(pc.APIKey) == "" && len(pc.APIKeys) == 0) || existing[pc.ID] {
 			continue
 		}
 		p.Add(&auth.Auth{

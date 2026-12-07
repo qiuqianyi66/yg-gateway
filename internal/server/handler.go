@@ -178,6 +178,9 @@ type Config struct {
 type ProviderEndpoint struct {
 	BaseURL string
 	APIKey  string
+	// APIKeys 多 key 轮询（F9）：非空时出站按环选 key，401/403 的那把冷却 30min。
+	// 与 APIKey 互斥（配置层 fail fast）；账号级 api_key 仍优先于本字段。
+	APIKeys []string
 	// 以下为展示元数据（F7 /status providers[] + 面板汇总条）：
 	// Kind 协议族（provider.Kind，如 "openai_compat"）；Quota 额度语义（如 "metered"）；
 	// Models 模型白名单；Enabled 是否参与流量。均为静态描述，不参与出站路由决策
@@ -275,6 +278,9 @@ type Handler struct {
 	// providerGate provider / fallback 端点级健康闸（F8，见 providerhealth.go）：
 	// 冷却期内本地拒绝（0 出站），到期 half-open 单放 1 次试探。进程内状态、重启清零。
 	providerGate *providerGate
+	// keyRing providers[].api_keys[] 轮询环（F9，见 providerkeys.go）：401/403 的 key
+	// 冷却 30min，其余 key 顶上。进程内状态、重启清零。
+	keyRing *providerKeyRing
 }
 
 // NewHandler 构建 handler。
@@ -296,6 +302,7 @@ func NewHandler(cfg Config) *Handler {
 	h.keyRPM = newKeyRPMGuard()
 	h.idem = newIdemStore()
 	h.providerGate = newProviderGate()
+	h.keyRing = newProviderKeyRing()
 	h.guardrail = cfg.Guardrail
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
 	h.mux.HandleFunc("POST /v1/messages", h.withAuth(h.anthropicMessages))
@@ -304,6 +311,9 @@ func NewHandler(cfg Config) *Handler {
 	// /v1/interpret：对话解读（纯规则、零模型调用）。只读观察，不参与主链路。
 	h.mux.HandleFunc("POST /v1/interpret", h.withAuth(h.rateLimited(h.interpret)))
 	h.mux.HandleFunc("GET /v1/models", h.withAuth(h.rateLimited(h.models)))
+	// F6：单模型详情（OpenAI 兼容 GET /v1/models/{id}）。路由复用 models 的同口径列表，
+	// 避免"列表里有、详情 404"的分裂；不存在回 404 model_not_found。
+	h.mux.HandleFunc("GET /v1/models/{id}", h.withAuth(h.rateLimited(h.modelByID)))
 	h.mux.HandleFunc("GET /status", h.withAuth(h.rateLimited(h.status)))
 	// /metrics：Prometheus 文本导出（F-710）。与 /status 同鉴权口径——指标含
 	// 账号池状态与 token 量，属敏感运维数据，不对未鉴权方开放。

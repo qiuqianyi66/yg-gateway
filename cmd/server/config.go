@@ -494,6 +494,9 @@ type ProviderConfig struct {
 	BaseURL string `json:"base_url"`
 	// APIKey Bearer 凭证。只在配置源；运行时不出日志/面板（R1/R2）。
 	APIKey string `json:"api_key"`
+	// APIKeys 多 key 轮询（F9）：与 api_key 互斥（同时给 fail fast）；空项忽略、去重。
+	// 轮询环在 server 层（providerkeys.go）：401/403 的 key 冷却 30min，其余顶上。
+	APIKeys []string `json:"api_keys,omitempty"`
 	// Models 显式白名单：请求模型命中才路由到此 provider；空 = unknown（不参与白名单路由）。
 	Models []string `json:"models"`
 	// Balance 静态余额（-1 = unknown）。P1 先静态配置，P2 接额度查询端点。
@@ -545,6 +548,12 @@ func (c *Config) normalizeProviders() error {
 			return fmt.Errorf("providers[%d].id: 重复 %q", i, p.ID)
 		}
 		seen[p.ID] = true
+		// F9：api_key 与 api_keys 互斥——两处都填时无法判定谁是真相源，fail fast
+		//（静默选一个会让另一处 forever 不生效，R10）。
+		if strings.TrimSpace(p.APIKey) != "" && len(p.APIKeys) > 0 {
+			return fmt.Errorf("providers[%d] (%s): api_key 与 api_keys 只能二选一", i, p.ID)
+		}
+		p.APIKeys = normalizeProviderAPIKeys(p.APIKeys)
 		if !p.Enabled {
 			continue
 		}
@@ -563,6 +572,25 @@ func (c *Config) normalizeProviders() error {
 		}
 	}
 	return nil
+}
+
+// normalizeProviderAPIKeys 过滤空项并按首次出现顺序去重（空 key 会让 Bearer 为空，
+// 重复 key 会让轮询环白转一圈）。
+func normalizeProviderAPIKeys(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, k := range in {
+		k = strings.TrimSpace(k)
+		if k == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, k)
+	}
+	return out
 }
 
 // FallbackEndpointConfig 级联列表中的单个备用端点（R-107）。

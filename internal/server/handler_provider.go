@@ -48,8 +48,23 @@ func (run *chatRun) serveProviderCompat(w http.ResponseWriter, r *http.Request, 
 	// provider 标记、不写 api_key）。两者都空 normalizeProviders 拦不下（它看不到
 	// auths/ 里的账号），出站会拿到空 Bearer 并由上游 401 暴露——不在此静默兜底（R10）。
 	key := ep.APIKey
+	fromRing := false
 	if acct.APIKey != "" {
 		key = acct.APIKey
+	} else if len(ep.APIKeys) > 0 {
+		// F9：多 key 轮询。全部冷却中 → 本地拒绝（0 出站），不记账号失败。
+		k, ok := h.keyRing.pick(pid, ep.APIKeys, time.Now())
+		if !ok {
+			run.lastProviderFail = &providerFailure{Kind: pfClient, Reason: "all provider api keys cooling"}
+			run.lastErr = &upstream.Error{
+				Kind:   upstream.ErrProvider,
+				Status: http.StatusServiceUnavailable,
+				Msg:    "all provider api keys are cooling down",
+			}
+			log.Printf("[provider] 本地拒绝(0 出站) provider=%s reason=all keys cooling model=%s", pid, bareModel)
+			return false
+		}
+		key, fromRing = k, true
 	}
 	compat := upstream.OpenAICompatEndpoint{BaseURL: ep.BaseURL, APIKey: key}
 	ctx, cancel := context.WithTimeout(r.Context(), providerCompatTimeout)
@@ -80,7 +95,14 @@ func (run *chatRun) serveProviderCompat(w http.ResponseWriter, r *http.Request, 
 		b, _ := io.ReadAll(resp.Body)
 		ra, _ := upstream.ParseRetryAfter(resp.Header)
 		// F15 判定矩阵：429/404 不是账号的错，不许记到账号头上（见 providerfail.go）。
-		run.lastProviderFail = classifyProviderFailure(resp.StatusCode, string(b), ra)
+		pf := classifyProviderFailure(resp.StatusCode, string(b), ra)
+		// F9：轮询 key 被 401/403 → 冷却这把 key，失败降级为 client（不罚账号）——
+		// 多 key 场景下"某把 key 失效"换一把即可，和账号健康无关。
+		if fromRing && pf.Kind == pfCredential {
+			h.keyRing.noteAuthFailure(key, time.Now())
+			pf = &providerFailure{Kind: pfClient, Status: resp.StatusCode, Reason: "provider key rejected (cooled)"}
+		}
+		run.lastProviderFail = pf
 		log.Printf("[provider] 上游错误 provider=%s acct=%s model=%s status=%d verdict=%s body=%s",
 			pid, logfmt.Label(acct.UID, acct.Nickname), bareModel, resp.StatusCode,
 			run.lastProviderFail.Kind, logfmt.Truncate(string(b), 200))
@@ -110,6 +132,7 @@ func (run *chatRun) serveProviderCompat(w http.ResponseWriter, r *http.Request, 
 			return false
 		}
 		run.noteProviderSuccess(acct, sessKey)
+		h.keyRing.noteOK(key)
 		st.outcome = reqlog.OutcomeSuccess
 		return true
 	}
@@ -146,6 +169,7 @@ func (run *chatRun) serveProviderCompat(w http.ResponseWriter, r *http.Request, 
 	//（判据同 handler_fallback.forwardToOne）。
 	_, _ = w.Write(respBody)
 	run.noteProviderSuccess(acct, sessKey)
+	h.keyRing.noteOK(key)
 	st.outcome = reqlog.OutcomeSuccess
 	return true
 }

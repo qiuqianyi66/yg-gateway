@@ -186,6 +186,60 @@ func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// modelByID GET /v1/models/{id}（F6）：返回与列表同口径的单条模型对象。
+//
+// 匹配顺序：① 与列表 id 逐字相等（客户端通常直接拿列表 id 回查，含 "cn:" 前缀与
+// " ×0.05" 倍率后缀）；② 归一化比较（去 realm 前缀、去倍率后缀），照顾手敲裸名的
+// 场景。两者都没有 → 404 model_not_found（OpenAI 语义）。
+//
+// 为什么不复用列表里的 map 直接返回：列表 id 带展示后缀，客户端拿它当 model 字段
+// 发请求时 resolveModel 会再解析一次；详情返回的 id 必须与列表一致，否则客户端
+// 「看到 A、查到 B」。
+func (h *Handler) modelByID(w http.ResponseWriter, r *http.Request) {
+	key, ok := h.authenticate(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": map[string]any{"message": "unauthorized"}})
+		return
+	}
+	realmFilter := ""
+	if key != nil {
+		realmFilter = key.Realm
+	}
+	id := r.PathValue("id")
+	data := h.appendProviderModels(h.modelList(realmFilter))
+	want := normalizeModelLookupID(id)
+	for _, m := range data {
+		mid, _ := m["id"].(string)
+		if mid == id {
+			writeJSON(w, http.StatusOK, m)
+			return
+		}
+		if want != "" && normalizeModelLookupID(mid) == want {
+			writeJSON(w, http.StatusOK, m)
+			return
+		}
+	}
+	writeJSON(w, http.StatusNotFound, map[string]any{
+		"error": map[string]any{
+			"message": "model not found: " + id,
+			"type":    "invalid_request_error",
+			"code":    "model_not_found",
+		},
+	})
+}
+
+// normalizeModelLookupID 把列表/请求里的模型 id 归一成裸名：去 "cn:"/"global:" 前缀、
+// 去 " ×0.05" 倍率后缀。只用于**详情查询的模糊匹配**，不参与路由。
+func normalizeModelLookupID(id string) string {
+	s := strings.TrimSpace(id)
+	s = strings.TrimPrefix(s, "cn:")
+	s = strings.TrimPrefix(s, "global:")
+	if i := strings.Index(s, " ×"); i > 0 {
+		s = s[:i]
+	}
+	return strings.TrimSpace(s)
+}
+
 // appendProviderModels 把启用 provider 的 models[] 追加到 /v1/models 列表（F7 打磨：
 // 否则用户在 Cursor/Cline 等客户端里根本看不到自己配的 provider 模型，功能等于不可用）。
 // 用**裸名**（不带 cn:/global: 前缀、不带倍率后缀）——provider 是单域上游，realm 是
