@@ -3,7 +3,7 @@
 ## 一行回滚
 
 ```powershell
-cd C:\Users\yanha\Desktop\yg-gateway
+cd <repo>
 Remove-Item internal\server\autoroute.go, internal\server\autoroute_test.go -Force
 ```
 

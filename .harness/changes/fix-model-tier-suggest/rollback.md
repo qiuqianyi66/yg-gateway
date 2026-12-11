@@ -11,7 +11,7 @@
 纯源码，无二进制/数据变更：
 
 ```powershell
-Set-Location C:\Users\yanha\Desktop\yg-gateway
+Set-Location <repo>
 git checkout -- internal/server/chatflow.go
 Remove-Item internal/server/modeltier.go, internal/server/modeltier_test.go
 ```
