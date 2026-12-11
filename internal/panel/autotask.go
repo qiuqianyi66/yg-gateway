@@ -211,6 +211,16 @@ func (p *Panel) accountTaskAuto(w http.ResponseWriter, r *http.Request) {
 	if a == nil {
 		return
 	}
+	// 与 growth 队列同口径：global / 企业版没有 CN 成长任务体系，禁止手点入口
+	// 把桌面/成长剧本（CN 域指纹）打到非 CN 账号上。
+	if a.IsGlobal() {
+		writeErr(w, http.StatusBadRequest, "global realm（无 CN 成长任务体系）")
+		return
+	}
+	if a.IsEnterprise() {
+		writeErr(w, http.StatusBadRequest, "enterprise realm（无 CN 成长任务体系）")
+		return
+	}
 	var body struct {
 		TaskCode string `json:"task_code"`
 	}
@@ -481,6 +491,15 @@ func (p *Panel) accountTaskAutoAll(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
 	a := p.accountByUID(w, uid)
 	if a == nil {
+		return
+	}
+	// 同 accountTaskAuto：非 CN 账号直接拒绝，避免一键全量把 CN 剧本打过去。
+	if a.IsGlobal() {
+		writeErr(w, http.StatusBadRequest, "global realm（无 CN 成长任务体系）")
+		return
+	}
+	if a.IsEnterprise() {
+		writeErr(w, http.StatusBadRequest, "enterprise realm（无 CN 成长任务体系）")
 		return
 	}
 	// per-account 互斥（与单任务动作共用一把锁）：重复点击 409。

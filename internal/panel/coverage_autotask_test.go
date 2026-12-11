@@ -2508,6 +2508,24 @@ func TestPanelAutoTaskAccountTaskAutoUnknownAccount(t *testing.T) {
 	caEqStr(t, caStr(t, caDecode(t, rec), "error"), "account not found", "错误文本")
 }
 
+// 非 CN 账号（global）不允许手动触发 CN 成长剧本：400 + 零上游调用。
+func TestPanelAutoTaskAccountTaskAutoRejectsGlobal(t *testing.T) {
+	caFastGaps(t)
+	f := caNewFake()
+	ga := &auth.Auth{UID: "ug", Nickname: "global", AccessToken: "tok-ug", Domain: "www.workbuddy.ai"}
+	p := caNewPanel(t, f, ga)
+	rec := caAutoReq(p, "ug", `{"task_code":"chat_5"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("code=%d, want 400 (body=%s)", rec.Code, rec.Body)
+	}
+	if got := caStr(t, caDecode(t, rec), "error"); !strings.Contains(got, "global realm") {
+		t.Fatalf("error=%q, want 含 global realm", got)
+	}
+	if n := len(f.calls); n != 0 {
+		t.Fatalf("global 账号不应发起上游调用，实际 %d 次", n)
+	}
+}
+
 // 无自动化动作的任务 → 501（明确告知需客户端内交互，而不是静默失败）。
 func TestPanelAutoTaskAccountTaskAutoUnsupportedCode(t *testing.T) {
 	caFastGaps(t)
@@ -3010,6 +3028,25 @@ func TestPanelAutoTaskAccountTaskAutoAllRespondsWithResults(t *testing.T) {
 	// 流水线结束后账号锁必须已释放（否则后续任何入口都永久 409）。
 	if !caWaitUnlocked(t, p, "u1") {
 		t.Fatal("一键完成后必须释放账号锁")
+	}
+}
+
+// 非 CN 账号一键全量也要拒绝，不能绕过单任务入口的 realm 门控。
+func TestPanelAutoTaskAccountTaskAutoAllRejectsGlobal(t *testing.T) {
+	caFastGaps(t)
+	f := caNewFake()
+	ga := &auth.Auth{UID: "ug", Nickname: "global", AccessToken: "tok-ug", Domain: "www.workbuddy.ai"}
+	p := caNewPanel(t, f, ga)
+	rec := httptest.NewRecorder()
+	p.accountTaskAutoAll(rec, caPostUID("/panel/api/accounts/ug/tasks/auto_all", "ug", ""))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("code=%d, want 400 (body=%s)", rec.Code, rec.Body)
+	}
+	if got := caStr(t, caDecode(t, rec), "error"); !strings.Contains(got, "global realm") {
+		t.Fatalf("error=%q, want 含 global realm", got)
+	}
+	if n := len(f.calls); n != 0 {
+		t.Fatalf("global 账号不应发起上游调用，实际 %d 次", n)
 	}
 }
 
