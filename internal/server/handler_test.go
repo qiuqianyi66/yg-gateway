@@ -973,6 +973,34 @@ func TestChat401HTMLSaveAtomicFailureStillRetries(t *testing.T) {
 	}
 }
 
+// 两个账号的 token 都已被吊销：每个号最多 1 次 chat + 1 次 refresh，不得形成风暴。
+func TestChat401HTMLTwoDeadAccountsNoStorm(t *testing.T) {
+	up, stats := newAuth401Upstream(t, http.StatusUnauthorized,
+		`{"code":12153,"msg":"refresh token revoked"}`, http.StatusOK)
+	a1 := new401Auth(t, "u1")
+	a2 := new401Auth(t, "u2")
+	p := testPoolWith(a1, a2)
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	if got := atomic.LoadInt32(&stats.chat); got != 2 {
+		t.Errorf("chat calls=%d want 2（两个号各一次，不得重试风暴）", got)
+	}
+	if got := atomic.LoadInt32(&stats.refresh); got != 2 {
+		t.Errorf("refresh calls=%d want 2", got)
+	}
+	for _, uid := range []string{"u1", "u2"} {
+		if st, _ := p.Status(uid); !st.Disabled {
+			t.Errorf("%s 应被禁用: %+v", uid, st)
+		}
+	}
+}
+
 // 401 HTML → refresh 成功但新 token 仍 401 → 只打 2 次 chat、1 次 refresh，账号禁用，503。
 func TestChat401HTMLPersistsAfterRefreshDisables(t *testing.T) {
 	up, stats := newAuth401Upstream(t, http.StatusOK,

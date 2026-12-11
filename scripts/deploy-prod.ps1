@@ -862,6 +862,23 @@ try {
     if ($modelsOk) { Write-Ok ('/v1/models 200，' + $modelIds.Count + ' 个模型') } else { Write-Bad ('/v1/models 失败：HTTP ' + $(if ($models) { $models.Status } else { '无响应' })) }
 
     $useModel = $SmokeModel
+    # 默认冒烟模型不盲取 /v1/models 第一个：目录里可能有上游 11102 的坏条目
+    #（实测 cn:hy4-preview-f 排在前，首轮部署因此假红 exit 3）。优先挑已知可用的
+    # 免费/低价模型；全都不在目录时才回落第一个。
+    $smokePreferred = @(
+        'cn:deepseek-v4.1-flash',
+        'cn:hy4flash-free',
+        'global:deepseek-v4.1-flash',
+        'global:hy4flash-free',
+        'cn:glm-5.3',
+        'global:gpt-5.6-luna'
+    )
+    if (-not $useModel) {
+        foreach ($p in $smokePreferred) {
+            $hit = @($modelIds | Where-Object { ([string]$_).StartsWith($p) } | Select-Object -First 1)
+            if ($hit.Count -gt 0) { $useModel = [string]$hit[0]; break }
+        }
+    }
     if (-not $useModel -and $modelIds.Count -gt 0) { $useModel = [string]$modelIds[0] }
     if (-not $useModel) {
         [void]$smoke.Add([pscustomobject]@{ name = 'chat'; ok = $false; detail = '拿不到可用模型，跳过对话冒烟' })
