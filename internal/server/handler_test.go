@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -786,6 +787,214 @@ func TestChatSessionDeadDisables(t *testing.T) {
 	st, _ := p.Status("u1")
 	if !st.Disabled {
 		t.Errorf("account should be disabled: %+v", st)
+	}
+}
+
+// ---- 401 无业务信封：强制 refresh 一次 → 成功重试 / 失败或仍 401 禁用 ----
+
+type auth401Stats struct{ chat, refresh int32 }
+
+// newAuth401Upstream 模拟 edge/openresty 的 401 HTML（无业务信封）。
+// 旧 token（Bearer oldat）恒 401 HTML；刷新后新 token 走 afterRefreshStatus。
+// refresh 端点按 refreshStatus/refreshBody 应答。
+func newAuth401Upstream(t *testing.T, refreshStatus int, refreshBody string, afterRefreshStatus int) (*upstream.Client, *auth401Stats) {
+	t.Helper()
+	stats := &auth401Stats{}
+	up := &upstream.Client{
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			ct, body := "application/json", ""
+			status := 0
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/v2/plugin/auth/token/refresh"):
+				atomic.AddInt32(&stats.refresh, 1)
+				status, body = refreshStatus, refreshBody
+			case strings.HasSuffix(r.URL.Path, "/v2/chat/completions"):
+				atomic.AddInt32(&stats.chat, 1)
+				if r.Header.Get("Authorization") == "Bearer newat" {
+					status = afterRefreshStatus
+				} else {
+					status = http.StatusUnauthorized
+				}
+				if status == http.StatusOK {
+					ct, body = "text/event-stream", sseOK
+				} else {
+					ct, body = "text/html", `<html><head><title>401 Authorization Required</title></head><body>openresty</body></html>`
+				}
+			default:
+				t.Errorf("unexpected path %s", r.URL.Path)
+				status = http.StatusNotFound
+			}
+			return &http.Response{
+				StatusCode: status,
+				Header:     http.Header{"Content-Type": []string{ct}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		})},
+		ChatBaseCN:    "https://fake.example",
+		BillingBaseCN: "https://fake.example",
+	}
+	return up, stats
+}
+
+func new401Auth(t *testing.T, uid string) *auth.Auth {
+	t.Helper()
+	return &auth.Auth{
+		UID: uid, AccessToken: "oldat", RefreshToken: "oldrt", ExpiresAt: 9999999999,
+		FilePath: filepath.Join(t.TempDir(), uid+".json"),
+	}
+}
+
+// 401 HTML → 强制 refresh 成功 → 同账号用新 token 重试 200；只打 1 次 refresh、2 次 chat。
+func TestChat401HTMLRefreshesThenRetries(t *testing.T) {
+	up, stats := newAuth401Upstream(t, http.StatusOK,
+		`{"code":0,"data":{"accessToken":"newat","refreshToken":"newrt","expiresIn":3600}}`, http.StatusOK)
+	a := new401Auth(t, "u1")
+	p := testPoolWith(a)
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s (refresh 后应重试成功)", rec.Code, rec.Body)
+	}
+	if got := atomic.LoadInt32(&stats.chat); got != 2 {
+		t.Errorf("chat calls=%d want 2 (旧 token 1 次 + 新 token 1 次)", got)
+	}
+	if got := atomic.LoadInt32(&stats.refresh); got != 1 {
+		t.Errorf("refresh calls=%d want 1", got)
+	}
+	if got := a.AccessTokenValue(); got != "newat" {
+		t.Errorf("access token=%q want newat", got)
+	}
+	if st, _ := p.Status("u1"); st.Disabled {
+		t.Errorf("refresh 成功的账号不应被禁用: %+v", st)
+	}
+}
+
+// 401 HTML → refresh 返回 12153（session dead）→ 只打 1 次 chat、1 次 refresh，账号禁用，503。
+func TestChat401HTMLRefreshDeadDisables(t *testing.T) {
+	up, stats := newAuth401Upstream(t, http.StatusUnauthorized,
+		`{"code":12153,"msg":"refresh token revoked"}`, http.StatusOK)
+	a := new401Auth(t, "u1")
+	p := testPoolWith(a)
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	if got := atomic.LoadInt32(&stats.chat); got != 1 {
+		t.Errorf("chat calls=%d want 1（refresh 失败后不得再承诺重试）", got)
+	}
+	if got := atomic.LoadInt32(&stats.refresh); got != 1 {
+		t.Errorf("refresh calls=%d want 1", got)
+	}
+	if st, _ := p.Status("u1"); !st.Disabled {
+		t.Errorf("refresh 12153 应禁用账号: %+v", st)
+	}
+}
+
+// 401 HTML 且账号没有 refreshToken：无法自愈，直接禁用；不得白发一次 refresh。
+func TestChat401HTMLNoRefreshTokenDisables(t *testing.T) {
+	up, stats := newAuth401Upstream(t, http.StatusOK,
+		`{"code":0,"data":{"accessToken":"newat","refreshToken":"newrt","expiresIn":3600}}`, http.StatusOK)
+	a := &auth.Auth{
+		UID: "u1", AccessToken: "oldat", ExpiresAt: 9999999999,
+		FilePath: filepath.Join(t.TempDir(), "u1.json"),
+	}
+	p := testPoolWith(a)
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	if got := atomic.LoadInt32(&stats.chat); got != 1 {
+		t.Errorf("chat calls=%d want 1", got)
+	}
+	if got := atomic.LoadInt32(&stats.refresh); got != 0 {
+		t.Errorf("refresh calls=%d want 0（无 refreshToken 不得白打一次）", got)
+	}
+	if st, _ := p.Status("u1"); !st.Disabled {
+		t.Errorf("无 refreshToken 的 401 应禁用账号: %+v", st)
+	}
+}
+
+// 401 HTML → refresh 端点 500（网络/上游抖动）→ 只喂连败、不禁用，最终 503。
+func TestChat401HTMLRefreshTransientFailureNotDisabled(t *testing.T) {
+	up, stats := newAuth401Upstream(t, http.StatusInternalServerError,
+		`{"code":50001,"msg":"refresh endpoint overloaded"}`, http.StatusOK)
+	a := new401Auth(t, "u1")
+	p := testPoolWith(a)
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	if got := atomic.LoadInt32(&stats.chat); got != 1 {
+		t.Errorf("chat calls=%d want 1", got)
+	}
+	if got := atomic.LoadInt32(&stats.refresh); got != 1 {
+		t.Errorf("refresh calls=%d want 1", got)
+	}
+	if st, _ := p.Status("u1"); st.Disabled {
+		t.Errorf("refresh 抖动不应禁用账号: %+v", st)
+	}
+}
+
+// 401 HTML → refresh 成功但 SaveAtomic 落盘失败：仍用内存新 token 重试成功（200）。
+func TestChat401HTMLSaveAtomicFailureStillRetries(t *testing.T) {
+	up, stats := newAuth401Upstream(t, http.StatusOK,
+		`{"code":0,"data":{"accessToken":"newat","refreshToken":"newrt","expiresIn":3600}}`, http.StatusOK)
+	a := new401Auth(t, "u1")
+	a.FilePath = filepath.Join(t.TempDir(), "missing-dir", "u1.json") // 父目录不存在 → 写盘失败
+	p := testPoolWith(a)
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s（落盘失败不应阻断内存 token 重试）", rec.Code, rec.Body)
+	}
+	if got := atomic.LoadInt32(&stats.chat); got != 2 {
+		t.Errorf("chat calls=%d want 2", got)
+	}
+	if got := a.AccessTokenValue(); got != "newat" {
+		t.Errorf("access token=%q want newat", got)
+	}
+}
+
+// 401 HTML → refresh 成功但新 token 仍 401 → 只打 2 次 chat、1 次 refresh，账号禁用，503。
+func TestChat401HTMLPersistsAfterRefreshDisables(t *testing.T) {
+	up, stats := newAuth401Upstream(t, http.StatusOK,
+		`{"code":0,"data":{"accessToken":"newat","refreshToken":"newrt","expiresIn":3600}}`, http.StatusUnauthorized)
+	a := new401Auth(t, "u1")
+	p := testPoolWith(a)
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	if got := atomic.LoadInt32(&stats.chat); got != 2 {
+		t.Errorf("chat calls=%d want 2（每账号最多刷新后重试一次，不得形成风暴）", got)
+	}
+	if got := atomic.LoadInt32(&stats.refresh); got != 1 {
+		t.Errorf("refresh calls=%d want 1", got)
+	}
+	if st, _ := p.Status("u1"); !st.Disabled {
+		t.Errorf("刷新后仍 401 应禁用账号: %+v", st)
 	}
 }
 

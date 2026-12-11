@@ -62,10 +62,14 @@ type chatRun struct {
 	body []byte
 	// bodyGen 每次 body 被改写递增；compactBody 按 gen 缓存 F14 的工具结果压缩结果，
 	// 保证一次请求内至多压缩一次（换号重试/流式非流式共用），改写后自动失效重算。
-	bodyGen          int
-	compactBody      []byte
-	compactGen       int
-	tried            map[string]bool
+	bodyGen     int
+	compactBody []byte
+	compactGen  int
+	tried       map[string]bool
+	// authRetried 记录本请求内已对哪些账号做过「401 无信封 → 强制 refresh」。
+	// 每个账号最多刷一次；刷新后仍 401 即判定会话不可救，Disable 止损，
+	// 不再换号/重试放大上游调用（2026-12-11：两个已吊销 cn 号曾被连打 40 次 401）。
+	authRetried      map[string]bool
 	modelBlock       pool.ModelBlockStatus
 	groupFilteredOut bool
 	lastErr          error
@@ -721,6 +725,12 @@ func (run *chatRun) handleErrorPath(w http.ResponseWriter, i int, r *http.Reques
 				st.outcome = reqlog.OutcomeHTTPError
 				return errHandled
 			}
+		}
+		// 401 且无业务信封（edge/openresty HTML）：先强制 refresh 一次，避免
+		// 对已吊销 token 反复换号重试（2026-12-11 实测同一请求对两个死号连打
+		// 40 次 401）。刷新失败/重试仍 401 → handle401 禁用账号止损。
+		if status == http.StatusUnauthorized && kind == upstream.ErrClient {
+			return run.handle401(i, r, acct, respBody, uerr)
 		}
 		// lastErr 携带完整 body（uerr.Msg 在 upstream 侧截断 200 字符，透传语义
 		// 要求原文全量）+ Kind/RetryAfter（末端映射与冷却时长共用）。
