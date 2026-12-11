@@ -561,9 +561,9 @@ func (c *Config) normalizeProviders() error {
 			continue
 		}
 		switch provider.Kind(p.Kind) {
-		case provider.KindOpenAICompat, provider.KindArk:
+		case provider.KindOpenAICompat, provider.KindArk, provider.KindAnthropic:
 		default:
-			return fmt.Errorf("providers[%d] (%s).kind: 非法 %q（可选 openai_compat / ark）", i, p.ID, p.Kind)
+			return fmt.Errorf("providers[%d] (%s).kind: 非法 %q（可选 openai_compat / ark / anthropic）", i, p.ID, p.Kind)
 		}
 		switch provider.QuotaKind(p.Quota) {
 		case provider.QuotaMetered, provider.QuotaWindow:

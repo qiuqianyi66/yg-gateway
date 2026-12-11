@@ -333,7 +333,13 @@ func (run *chatRun) rotateAndServe(w http.ResponseWriter, r *http.Request, chatM
 				}
 				continue
 			}
-			if run.serveProviderCompat(w, r, acct, ep, attemptStarted) {
+			served := false
+			if ep.Kind == "anthropic" {
+				served = run.serveProviderAnthropic(w, r, acct, ep, attemptStarted)
+			} else {
+				served = run.serveProviderCompat(w, r, acct, ep, attemptStarted)
+			}
+			if served {
 				return true
 			}
 			// provider 出站与 codebuddy 同一条客户端取消语义：请求 ctx 已取消时

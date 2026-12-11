@@ -24,6 +24,10 @@ const (
 	KindOpenAICompat Kind = "openai_compat"
 	// KindArk 火山方舟 Ark（OpenAI 兼容族，但模型目录与额度口径独立登记）。
 	KindArk Kind = "ark"
+	// KindAnthropic Anthropic Messages 协议族（/v1/messages + x-api-key）。
+	// F7：出站 adapter 在 server 层把 OpenAI chat 翻译成 Anthropic Messages，
+	// 再把响应/事件流转回 OpenAI——两端协议都由网关终结。
+	KindAnthropic Kind = "anthropic"
 )
 
 // QuotaKind 额度语义——决定「剩余额度」是什么意思，选号策略据此分派。

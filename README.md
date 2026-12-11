@@ -371,7 +371,7 @@ YG Gateway 把 CodeBuddy 账号池包装成一个 OpenAI / Anthropic 兼容端�
 - **不会串池**：provider 账号不进 credits 加权；CodeBuddy 账号也不会被误派到 provider 端点。
 - **面板**：账号卡显示 provider 徽标，顶部汇总条给出每个 provider 的账号数与启用状态。
 
-> `kind` 可选 `ark` / `openai_compat`（都走 OpenAI 兼容 + Bearer）；`quota` 可选 `metered` / `window`（`credits` 是 CodeBuddy 专属，配了会被拒）。
+> `kind` 可选 `ark` / `openai_compat`（都走 OpenAI 兼容 + Bearer）/ `anthropic`（Messages 协议 + `x-api-key`，F7）。`anthropic` 的 `base_url` 支持 `https://api.anthropic.com`、`https://host/v1`、`https://host/v1/messages` 三种写法；只支持纯文本，图片/工具调用会明确 400。`quota` 可选 `metered` / `window`（`credits` 是 CodeBuddy 专属，配了会被拒）。
 
 ## 安全基线（部署必读）
 
