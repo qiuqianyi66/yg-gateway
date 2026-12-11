@@ -119,3 +119,29 @@ gpt4free 式逆向与指纹伪装（`traceparent`/`b3`/UA 对齐）；channel-pa
 3. ❌ 放弃
 
 等待明确决策——「继续」≠ 批准。
+
+## 9. 执行快照（2026-12-11，HEAD b565424，已上生产）
+
+**已完成并有验收证据**
+
+| F | 提交/文件 | 验收证据 |
+|---|---|---|
+| F14 | `53ac0c0` `toolcompact.go` | 41,033B → 6,312B（-84.6%）；3 条任务答对 |
+| F15 | 判定矩阵第一版 | 429 窗口/5xx/404 分判；`pfLocalQuota` 追加 |
+| F8 | `672bb61` `providerhealth.go` | 连 3 败熔断、half-open 单探 |
+| F9 | `972e70a` `providerkeys.go` | 3 key 轮转、401 冷却 |
+| F6 | `972e70a` `modelByID` | 已知 200 / 未知 404 |
+| F17 | `b565424` `providerquota.go` | `rpd=200` 第 201 次本地 429（`realm=local_quota`），单测 4 条 |
+| F1–F3 | `b565424` `gemini.go` | 生产 `GET /v1beta/models` 200（35 条）；`cn:hy4flash-free:generateContent` 200/STOP/“收到” |
+| F4 | `b565424` `cacheshadow.go` | `/metrics` 已出 `yg_cache_requests_total` / `yg_cache_hit_potential_total` |
+| F10（一半） | `b565424` `appendProviderModels` | provider 模型带 `reset_kind`/`free=true`(仅形态 A)/`requires_card`；缺失=未知 |
+
+**仍未完成（不要读成“没有”，是没做）**
+
+- **F10 定时体检**：无进程内定时器；`free` 的 true/false 还不能由体检两轮 ×0 推出。
+- **F5**：被 F4 数据 ≥15% 门槛阻塞（当前生产样本 0 命中，见 `/metrics`）。
+- **F7**：provider `kind=anthropic` 未实现（`provider.Kind` 仍只有 openai_compat / ark）。
+- **F11**：无片段中心端点/UI（QR 编码器 `app_qr.js` 已在，可直接复用）。
+- **F12**：`X-YG-Request-Id` 仅 `/v1/chat/completions` 有（复用 `X-Request-Id`）；`/v1/generations/{id}`、`/v1/credits` 未做。
+- **F13 / F16 / F18**：未做；F18 仍等外部五个渠道的 key 或本地网关地址。
+
