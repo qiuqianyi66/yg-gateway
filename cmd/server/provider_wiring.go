@@ -5,6 +5,7 @@ import (
 
 	"yg-gateway/internal/auth"
 	"yg-gateway/internal/pool"
+	"yg-gateway/internal/provider"
 	"yg-gateway/internal/server"
 )
 
@@ -32,6 +33,7 @@ func buildProviderRouting(cfg *Config, p *pool.Pool) map[string]server.ProviderE
 			Quota:   pc.Quota,
 			Models:  pc.Models,
 			Enabled: pc.Enabled,
+			Free:    providerFreeRuntime(pc.Free),
 		}
 		for _, m := range pc.Models {
 			_, bare := server.ResolveModel(m)
@@ -78,6 +80,37 @@ func ensureProviderAccounts(cfg *Config, p *pool.Pool) {
 			Nickname: pc.ID + " (config)",
 		})
 		existing[pc.ID] = true
+	}
+}
+
+// inheritPresetFree 显式配置优先；未给时继承 preset 的 FreeSpec（凭证永不继承）。
+func inheritPresetFree(explicit, preset *provider.FreeSpec) *provider.FreeSpec {
+	if explicit != nil {
+		return explicit
+	}
+	return preset
+}
+
+// providerFreeRuntime 把 provider.FreeSpec 收窄成 server 侧的运行期子集。
+// 指针 → 整数时 nil 归 0（0 = 未知/不限，不硬拦；绝不把「不知道」写成「不能用」）。
+func providerFreeRuntime(f *provider.FreeSpec) *server.ProviderFreeSpec {
+	if f == nil {
+		return nil
+	}
+	get := func(p *int) int {
+		if p == nil {
+			return 0
+		}
+		return *p
+	}
+	return &server.ProviderFreeSpec{
+		RPM:          get(f.Limits.RPM),
+		RPD:          get(f.Limits.DailyRequests),
+		TPD:          get(f.Limits.DailyTokens),
+		RequiresCard: f.RequiresCard,
+		Form:         string(f.Form),
+		ResetKind:    string(f.ResetKind),
+		ResetAt:      f.ResetAt,
 	}
 }
 

@@ -28,6 +28,9 @@ const (
 	pfModelGone
 	pfCredential
 	pfClient
+	// pfLocalQuota 网关侧免费额度硬闸（F17）：rpm/rpd 超限，本地 429、0 出站。
+	// 既不是账号的错，也不是上游的错——不罚账号、不冷却 provider。
+	pfLocalQuota
 )
 
 func (k providerFailKind) String() string {
@@ -40,6 +43,8 @@ func (k providerFailKind) String() string {
 		return "credential"
 	case pfClient:
 		return "client"
+	case pfLocalQuota:
+		return "local_quota"
 	default:
 		return "transient"
 	}
@@ -77,7 +82,7 @@ func (f *providerFailure) penalizesAccount() bool {
 		return true // 防御：判定缺失时保守按"上游故障"处理（与旧行为一致）
 	}
 	switch f.Kind {
-	case pfRateLimit, pfModelGone, pfClient:
+	case pfRateLimit, pfModelGone, pfClient, pfLocalQuota:
 		return false
 	default:
 		return true

@@ -320,6 +320,19 @@ func (run *chatRun) rotateAndServe(w http.ResponseWriter, r *http.Request, chatM
 				}
 				continue
 			}
+			// F17 免费额度硬闸：rpm / rpd 超限本地 429、0 出站。归因 local_quota，
+			// 与上游真实 429 分开；额度到点会用完，不是故障——不罚账号、不冷却 provider。
+			if okQuota, why, wait := h.quota.check(pid, ep.Free, time.Now()); !okQuota {
+				msg := "provider free quota exhausted (local reject, realm=local_quota): " + why
+				log.Printf("INFO: [provider] 本地拒绝(0 出站) provider=%s reason=local_quota/%s wait=%s model=%s",
+					pid, why, wait.Round(time.Second), run.bareModel)
+				run.lastErr = &upstream.Error{Kind: upstream.ErrSoftRate, Status: http.StatusTooManyRequests, Msg: msg, RetryAfter: wait}
+				run.fail(acct.UID)
+				if !rotateBackoff(i, r.Context()) {
+					break
+				}
+				continue
+			}
 			if run.serveProviderCompat(w, r, acct, ep, attemptStarted) {
 				return true
 			}

@@ -124,6 +124,18 @@ func (h *Handler) metricsHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// ---- 缓存影子（F4）：只回答「重复请求占比」，不改响应 ----
+	// 命中率 = hit_potential / requests；<15% 不做 F5（见 cacheshadow.go）。
+	if h.cacheShadow != nil {
+		total, hit := h.cacheShadow.snapshot()
+		p.Help("yg_cache_requests_total", "Chat requests observed by the cache shadow (denominator of potential hit rate).").
+			Type("yg_cache_requests_total", "counter")
+		p.Counter("yg_cache_requests_total", total)
+		p.Help("yg_cache_hit_potential_total", "Requests whose exact fingerprint repeated within the shadow TTL; potential cache hits only, no response change.").
+			Type("yg_cache_hit_potential_total", "counter")
+		p.Counter("yg_cache_hit_potential_total", hit)
+	}
+
 	// ---- 账号池状态 ----
 	total, healthy, cooling, disabled, inFlightFull := h.cfg.Pool.CountsDetailed()
 	p.Help(metricNamePrefix+"accounts", "Account pool size by state.").

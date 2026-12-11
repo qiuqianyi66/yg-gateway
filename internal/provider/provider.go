@@ -99,6 +99,9 @@ type FreeLimits struct {
 	RPM           *int `json:"rpm,omitempty"`
 	TPM           *int `json:"tpm,omitempty"`
 	DailyRequests *int `json:"daily_requests,omitempty"`
+	// DailyTokens 每日 token 上限（tpd）。nil = 未知；运行期暂不硬判（需要逐请求
+	// token 累计，属 usage 归因的下一刀），先作为数据与展示口径。
+	DailyTokens *int `json:"daily_tokens,omitempty"`
 }
 
 // FreeSpec 一家上游的免费额度形态（纯数据，不参与出站、不参与选号）。
@@ -113,6 +116,9 @@ type FreeSpec struct {
 	ExpiresAt  string     `json:"expires_at,omitempty"` // 一次性额度的到期日；无/未知省略
 	VerifiedAt string     `json:"verified_at,omitempty"`
 	Notes      string     `json:"notes,omitempty"`
+	// RequiresCard 免费额度是否需要绑定银行卡（freellm 同字段口径）。
+	// 只做展示/准入提示，不参与出站：卡是账号供给问题，网关不代绑。
+	RequiresCard bool `json:"requires_card,omitempty"`
 }
 
 func intPtr(v int) *int { return &v }

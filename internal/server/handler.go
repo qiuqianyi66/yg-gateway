@@ -181,6 +181,9 @@ type ProviderEndpoint struct {
 	// APIKeys 多 key 轮询（F9）：非空时出站按环选 key，401/403 的那把冷却 30min。
 	// 与 APIKey 互斥（配置层 fail fast）；账号级 api_key 仍优先于本字段。
 	APIKeys []string
+	// Free 免费额度形态（F17）：rpm/rpd 由网关侧硬闸计数（providerquota.go），
+	// 超限本地 429、0 出站。nil = 未知（不拦）。
+	Free *ProviderFreeSpec
 	// 以下为展示元数据（F7 /status providers[] + 面板汇总条）：
 	// Kind 协议族（provider.Kind，如 "openai_compat"）；Quota 额度语义（如 "metered"）；
 	// Models 模型白名单；Enabled 是否参与流量。均为静态描述，不参与出站路由决策
@@ -281,6 +284,12 @@ type Handler struct {
 	// keyRing providers[].api_keys[] 轮询环（F9，见 providerkeys.go）：401/403 的 key
 	// 冷却 30min，其余 key 顶上。进程内状态、重启清零。
 	keyRing *providerKeyRing
+	// quota provider 免费额度硬闸（F17，见 providerquota.go）：rpm/rpd 超限本地 429、
+	// 0 出站，归因 local_quota。进程内计数、重启清零。
+	quota *providerQuota
+	// cacheShadow 缓存影子统计（F4，见 cacheshadow.go）：只量化重复请求，
+	// 不改响应、不影响账号计数。
+	cacheShadow *cacheShadow
 }
 
 // NewHandler 构建 handler。
@@ -303,6 +312,8 @@ func NewHandler(cfg Config) *Handler {
 	h.idem = newIdemStore()
 	h.providerGate = newProviderGate()
 	h.keyRing = newProviderKeyRing()
+	h.quota = newProviderQuota()
+	h.cacheShadow = newCacheShadow()
 	h.guardrail = cfg.Guardrail
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
 	h.mux.HandleFunc("POST /v1/messages", h.withAuth(h.anthropicMessages))
@@ -314,6 +325,9 @@ func NewHandler(cfg Config) *Handler {
 	// F6：单模型详情（OpenAI 兼容 GET /v1/models/{id}）。路由复用 models 的同口径列表，
 	// 避免"列表里有、详情 404"的分裂；不存在回 404 model_not_found。
 	h.mux.HandleFunc("GET /v1/models/{id}", h.withAuth(h.rateLimited(h.modelByID)))
+	// F1–F3：Gemini 兼容入口（协议翻译层，复用 chatCompletions 主链路）。
+	h.mux.HandleFunc("GET /v1beta/models", h.withAuth(h.rateLimited(h.geminiModels)))
+	h.mux.HandleFunc("POST /v1beta/models/{model}", h.withAuth(h.geminiGenerate))
 	h.mux.HandleFunc("GET /status", h.withAuth(h.rateLimited(h.status)))
 	// /metrics：Prometheus 文本导出（F-710）。与 /status 同鉴权口径——指标含
 	// 账号池状态与 token 量，属敏感运维数据，不对未鉴权方开放。
@@ -332,37 +346,6 @@ func NewHandler(cfg Config) *Handler {
 		h.mux.Handle("/panel/", cfg.Panel) // /panel → /panel/ 由 ServeMux 自动重定向
 	}
 	return h
-}
-
-// notFound 未匹配路径 / 方法错误的 OpenAI 错误信封兜底。
-//
-// 405 的判定：Go 1.22 ServeMux 在「路径已注册但方法不符」时会把请求交给最长的
-// 匹配模式，而 "/" 兜底模式对任意方法都匹配，所以这里无法从 mux 直接得知"是否
-// 存在其他方法的同路径"。用已知路由表做显式判定：路径命中已知路由集合且方法与
-// 该路径允许的方法不符 → 405；否则 404。显式表比探测 mux 内部状态更稳。
-func (h *Handler) notFound(w http.ResponseWriter, r *http.Request) {
-	path := r.URL.Path
-	// 已知路径 → 该路径允许的方法集合。
-	known := map[string]map[string]bool{
-		"/v1/chat/completions": {"POST": true},
-		"/v1/messages":         {"POST": true},
-		"/v1/models":           {"GET": true},
-		"/status":              {"GET": true},
-		"/metrics":             {"GET": true},
-		"/healthz":             {"GET": true},
-	}
-	if methods, ok := known[path]; ok {
-		if !methods[r.Method] {
-			w.Header().Set("Allow", allowHeader(methods))
-			writeOpenAIError(w, http.StatusMethodNotAllowed, "method_not_allowed",
-				"method "+r.Method+" not allowed on "+path)
-			return
-		}
-		// 路径与方法都合法却没被 mux 服务：理论上不可达（模式已注册）。
-		// 兜底为 404，避免留下无响应的死路。
-	}
-	writeOpenAIError(w, http.StatusNotFound, "not_found",
-		"unknown endpoint: "+r.Method+" "+path)
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -653,6 +636,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	st := prep.st
 	defer st.done()
+	// F4 缓存影子：只记重复指纹（零行为代价），为 F5 是否值得做提供数据。
+	h.cacheShadow.note(prep.bareModel, prep.body, time.Now())
 	// F-305 可观测性收口：重试放大率直方图 + 慢请求计数。defer 恰好执行一次，
 	// 覆盖成功/失败/轮转耗尽/fallback 全结局；中途不泄漏、不重复（见 retry_metrics.go）。
 	// 用 prep.bareModel 而非下方解构的局部变量：defer 参数在 defer 语句处即求值，

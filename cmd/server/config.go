@@ -499,6 +499,8 @@ type ProviderConfig struct {
 	APIKeys []string `json:"api_keys,omitempty"`
 	// Models 显式白名单：请求模型命中才路由到此 provider；空 = unknown（不参与白名单路由）。
 	Models []string `json:"models"`
+	// Free 免费额度形态（F17）：不填继承 preset.Free；nil = 未知。rpm/rpd 由网关硬闸。
+	Free *provider.FreeSpec `json:"free,omitempty"`
 	// Balance 静态余额（-1 = unknown）。P1 先静态配置，P2 接额度查询端点。
 	Balance int64 `json:"balance"`
 	// Enabled 显式启用。false = 不参与流量（保守默认）。
@@ -537,6 +539,7 @@ func (c *Config) normalizeProviders() error {
 			if len(p.Models) == 0 {
 				p.Models = preset.Models
 			}
+			p.Free = inheritPresetFree(p.Free, preset.Free)
 		}
 		if p.ID == "" {
 			return fmt.Errorf("providers[%d].id: 必须非空", i)

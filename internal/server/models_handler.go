@@ -270,12 +270,27 @@ func (h *Handler) appendProviderModels(out []map[string]any) []map[string]any {
 				continue
 			}
 			seen[m] = true
-			out = append(out, map[string]any{
+			entry := map[string]any{
 				"id":       m,
 				"object":   "model",
 				"created":  1753600000,
 				"owned_by": pid,
-			})
+			}
+			// F10 暴露口径（三值纪律）：free 只写**确定**的 true（形态 A 永久免费），
+			// 其余省略 = 未知（真实判定等体检两轮 ×0 后再写；禁止用 !free 判否）。
+			// reset_kind 只在已知时写，缺失同样是未知。
+			if ep.Free != nil {
+				if ep.Free.Form == "A" {
+					entry["free"] = true
+				}
+				if ep.Free.ResetKind != "" {
+					entry["reset_kind"] = ep.Free.ResetKind
+				}
+				if ep.Free.RequiresCard {
+					entry["requires_card"] = true
+				}
+			}
+			out = append(out, entry)
 		}
 	}
 	return out
