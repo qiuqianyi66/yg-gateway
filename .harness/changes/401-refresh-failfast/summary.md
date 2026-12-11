@@ -59,3 +59,20 @@
 
 `git revert <commit>` → 重新构建 → `scripts/deploy-prod.ps1 -Exe <exe>`。
 无配置/状态迁移；旧版二进制保留在 `D:\yg-gateway\backups`。
+
+## 五、验证结果（2026-12-11）
+
+| 项 | 结果 |
+|---|---|
+| 提交 | `f4bf464 fix(server): 401 无信封先强制 refresh，失败或仍 401 立即禁用止损` |
+| 新 exe | SHA256 `CBC6576A762DE7E0327F1336BAAF0DE2B7417BFEFF4339150E451CEC2AE82C93`（11,889,152 B） |
+| 部署 | `deploy-prod-20261211-124816.json`：health 3/3，冒烟 3/3，退出码 0 |
+| cn 实测 | `cn:deepseek-v4.1-flash` → HTTP 200（231 tokens） |
+| global 实测 | `global:gpt-5.6-luna` → HTTP 200（243 tokens） |
+| 池状态 | total 3 / healthy 3 / cooling 0 / disabled 0；cn 1/1、global 2/2 |
+| 配置 | `upstream.user_agent=""`；`client_version=5.7.7`、`cli_version=2.137.1`；global 默认 UA 平台段为 `WorkBuddy AI` |
+| 已知无关失败 | `cn:hy4-preview-f` 仍 11102（上游目录无此模型）；首次部署默认冒烟恰好选中它 → 退出码 3，改用 `cn:deepseek-v4.1-flash` 重跑后退出码 0 |
+
+401 风暴本身未在生产复现（需死 token 才会触发），由 6 个单元测试覆盖：
+刷新成功重试、刷新 12153、无 refreshToken、刷新 5xx 不禁用、SaveAtomic 失败仍重试、
+刷新后仍 401 禁用。
